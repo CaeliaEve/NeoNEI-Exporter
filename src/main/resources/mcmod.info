@@ -1,0 +1,9 @@
+[
+  {
+    "modid": "neonei_exporter",
+    "name": "NeoNEI Exporter",
+    "description": "Exports NeoNEI dumps from a Minecraft client.",
+    "version": "0.1.0",
+    "mcversion": "1.7.10"
+  }
+]

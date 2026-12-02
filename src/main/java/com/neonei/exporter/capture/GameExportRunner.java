@@ -1,0 +1,78 @@
+package com.neonei.exporter.capture;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.neonei.exporter.io.DumpWriter;
+import com.neonei.exporter.job.ExportContext;
+import com.neonei.exporter.job.ExportJobManager;
+import com.neonei.exporter.job.ExportMode;
+import com.neonei.exporter.job.ExportRunner;
+import com.neonei.exporter.runtime.ClientTaskQueue;
+
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+public final class GameExportRunner implements ExportRunner {
+    private final RecipeCollector recipes = new RecipeCollector();
+
+    private record Start(GameEnvironment.State state, JsonObject environment) {}
+
+    @Override
+    public void run(ExportContext ctx) throws Exception {
+        Start start = ctx.onGameThread(() -> {
+            var state = GameEnvironment.inspect();
+            if (!state.inWorld()) throw new IllegalStateException("Join a world before exporting");
+            if (!state.neiLoaded()) throw new IllegalStateException("Wait until NEI finishes loading its item list");
+            return new Start(state, GameEnvironment.manifest(state));
+        });
+        try (DumpWriter writer = new DumpWriter(ctx.outputDir(), ctx.mode(), start.state().locale(), start.environment())) {
+            CaptureSession session = new CaptureSession(ctx, writer, start.state());
+            switch (ctx.mode()) {
+                case LOCALE -> new LocaleCollector().collect(session, recipes);
+                case DATA, ALL -> {
+                    var catalog = new ItemFluidCollector().collect(session);
+                    recipes.collect(session, false);
+                    new GtDomainCollector().collect(session);
+                    if (ctx.mode() == ExportMode.ALL) {
+                        recipes.collectIconTargets(session, catalog);
+                        new IconCollector().collect(session, catalog);
+                    }
+                }
+                case ICONS -> {
+                    var catalog = new ItemFluidCollector().collect(session);
+                    recipes.collectIconTargets(session, catalog);
+                    new IconCollector().collect(session, catalog);
+                }
+            }
+            session.progress("finish", 0, 1);
+            session.game(rows -> null);
+            session.progress("finish", 1, 1);
+            writer.finish();
+        }
+    }
+
+    public JsonObject status(ClientTaskQueue tasks, ExportJobManager jobs) {
+        return readClient(tasks, () -> GameEnvironment.inspect().status(RecipeCollector.handlerCount(), jobs.job(null)));
+    }
+
+    public JsonArray handlers(ClientTaskQueue tasks) {
+        return readClient(tasks, recipes::inspect);
+    }
+
+    private static <T> T readClient(ClientTaskQueue tasks, Callable<T> step) {
+        CompletableFuture<T> result = tasks.call(step);
+        try {
+            return result.get(3, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Client inspection was interrupted", interrupted);
+        } catch (ExecutionException | TimeoutException failure) {
+            throw new IllegalStateException("Client inspection failed", failure);
+        } finally {
+            result.cancel(false);
+        }
+    }
+}
