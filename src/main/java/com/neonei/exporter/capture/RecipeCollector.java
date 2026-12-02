@@ -173,6 +173,16 @@ final class RecipeCollector {
             return BotaniaRecipeAdapter.INSTANCE;
         if (Loader.isModLoaded("TConstruct") && TConstructRecipeAdapter.INSTANCE.supports(handler))
             return TConstructRecipeAdapter.INSTANCE;
+        if (Loader.isModLoaded("Avaritia") && AvaritiaRecipeAdapter.INSTANCE.supports(handler))
+            return AvaritiaRecipeAdapter.INSTANCE;
+        if (Loader.isModLoaded("AWWayofTime") && BloodMagicRecipeAdapter.INSTANCE.supports(handler))
+            return BloodMagicRecipeAdapter.INSTANCE;
+        if (Loader.isModLoaded("Railcraft") && RailcraftRecipeAdapter.INSTANCE.supports(handler))
+            return RailcraftRecipeAdapter.INSTANCE;
+        if (Loader.isModLoaded("BuildCraft|Core") && BuildCraftRecipeAdapter.INSTANCE.supports(handler))
+            return BuildCraftRecipeAdapter.INSTANCE;
+        if (Loader.isModLoaded("appliedenergistics2") && Ae2RecipeAdapter.INSTANCE.supports(handler))
+            return Ae2RecipeAdapter.INSTANCE;
         return GENERIC;
     }
 

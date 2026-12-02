@@ -3,6 +3,7 @@ package com.neonei.exporter.capture;
 import codechicken.nei.recipe.ICraftingHandler;
 import codechicken.nei.recipe.TemplateRecipeHandler;
 import net.minecraftforge.fluids.FluidStack;
+import net.minecraftforge.fluids.FluidTank;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -73,10 +74,35 @@ abstract class NeiRecipeEnrichment implements RecipeAdapter {
     static Object call(Object value, String name) throws ReflectiveOperationException {
         if (value == null) return null;
         try {
-            return value.getClass().getMethod(name).invoke(value);
+            var method = value.getClass().getMethod(name);
+            method.setAccessible(true);
+            return method.invoke(value);
         } catch (NoSuchMethodException absent) {
             return null;
         }
+    }
+
+    static Object staticField(ICraftingHandler handler, String owner, String name)
+            throws ReflectiveOperationException {
+        Class<?> type = Class.forName(owner, false, handler.getClass().getClassLoader());
+        return type.getField(name).get(null);
+    }
+
+    static Object staticCall(ICraftingHandler handler, String owner, String name)
+            throws ReflectiveOperationException {
+        Class<?> type = Class.forName(owner, false, handler.getClass().getClassLoader());
+        return type.getMethod(name).invoke(null);
+    }
+
+    static void grid(RecipeRow row, Object ingredients, boolean shaped, int size, int left, int top) {
+        if (ingredients instanceof List<?> stacks) {
+            Integer[] slots = RecipeGrid.slots(stacks, size, size, left, top, 18, 18);
+            if (slots != null) row.grid(size, size, shaped, slots);
+        }
+    }
+
+    static FluidStack tankFluid(Object positioned) throws ReflectiveOperationException {
+        return field(positioned, "tank") instanceof FluidTank tank ? tank.getFluid() : null;
     }
 
     static void number(RecipeRow row, String property, Object value) {

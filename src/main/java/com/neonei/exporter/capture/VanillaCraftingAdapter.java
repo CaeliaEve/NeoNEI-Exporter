@@ -20,23 +20,39 @@ import java.util.List;
 import java.util.Map;
 
 final class VanillaCraftingAdapter implements RecipeAdapter {
+    private static final NeiRecipeEnrichment FUEL = new NeiRecipeEnrichment() {
+        @Override public String name() { return "vanilla_crafting"; }
+        @Override String machine(String className) {
+            return "codechicken.nei.recipe.FuelRecipeHandler".equals(className) ? "fuel" : null;
+        }
+        @Override void enrich(String machine, Object cached, Object source, RecipeRow row)
+                throws ReflectiveOperationException {
+            enrichFuel(cached, row);
+        }
+    };
+
     @Override public String name() { return "vanilla_crafting"; }
 
     @Override
     public boolean supports(ICraftingHandler handler) {
         Class<?> type = handler.getClass();
         return type == ShapedRecipeHandler.class || type == ShapelessRecipeHandler.class
-                || type == FurnaceRecipeHandler.class;
+                || type == FurnaceRecipeHandler.class || FUEL.supports(handler);
     }
 
     @Override
     public String categoryId(ICraftingHandler handler) {
+        if (FUEL.supports(handler)) return FUEL.categoryId(handler);
         if (handler instanceof FurnaceRecipeHandler) return "smelting";
         return handler instanceof ShapelessRecipeHandler ? "crafting.shapeless" : "crafting.shaped";
     }
 
     @Override
     public void collect(ICraftingHandler handler, RecipeEmitContext emit) throws Exception {
+        if (FUEL.supports(handler)) {
+            FUEL.collect(handler, emit);
+            return;
+        }
         if (handler instanceof FurnaceRecipeHandler) {
             List<Map.Entry<ItemStack, ItemStack>> smelting = emit.snapshot(rows -> smelting());
             emit.emit(smelting, (entry, row) -> {
@@ -64,6 +80,16 @@ final class VanillaCraftingAdapter implements RecipeAdapter {
             row.grid(shaped, grid);
             result(row, recipe.getRecipeOutput());
         });
+    }
+
+    static void enrichFuel(Object cached, RecipeRow row) throws ReflectiveOperationException {
+        row.properties.addProperty("type", "fuel");
+        // The input/result pair is a cycling example, not a recipe supplied by this fuel.
+        row.properties.addProperty("fake", true);
+        if (NeiRecipeEnrichment.field(NeiRecipeEnrichment.field(cached, "fuel"), "burnTime") instanceof Number ticks) {
+            row.properties.addProperty("burnTimeTicks", ticks);
+            row.duration(ticks.longValue());
+        }
     }
 
     @SuppressWarnings("unchecked")

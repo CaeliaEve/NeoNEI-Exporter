@@ -33,7 +33,7 @@ final class RecipeRow {
         json.addProperty("voltageTier", voltageTier(eut));
     }
 
-    void duration(int ticks) { json.addProperty("durationTicks", ticks); }
+    void duration(long ticks) { json.addProperty("durationTicks", ticks); }
 
     private static int nextSlot(JsonArray side) {
         int slot = 0;
@@ -67,14 +67,31 @@ final class RecipeRow {
     }
 
     void grid(boolean shaped, Integer[] slots) {
+        grid(3, 3, shaped, slots);
+    }
+
+    void grid(int width, int height, boolean shaped, Integer[] slots) {
+        if (slots.length != RecipeGrid.cellCount(width, height))
+            throw new IllegalArgumentException("Crafting grid cell count does not match its dimensions");
         JsonArray cells = new JsonArray();
-        if (slots.length != 9) throw new IllegalArgumentException("A crafting grid needs nine cells");
         for (Integer slot : slots) cells.add(slot == null ? null : new JsonPrimitive(slot));
-        json.add("grid", object("width", 3, "height", 3, "shaped", shaped, "cells", cells));
+        json.add("grid", object("width", width, "height", height, "shaped", shaped, "cells", cells));
     }
 
     void input(int slot, String kind, JsonArray choices) {
         if (choices.size() > 0) inputs.add(object("slot", slot, "kind", kind, "choices", choices));
+    }
+
+    void keepInput(int slot) {
+        for (var entry : inputs) {
+            var input = entry.getAsJsonObject();
+            if (input.get("slot").getAsInt() != slot) continue;
+            for (var choice : input.getAsJsonArray("choices")) {
+                var value = choice.getAsJsonObject();
+                value.addProperty("consume", "keep");
+                if (value.get("amount").getAsLong() == 0) value.addProperty("amount", 1);
+            }
+        }
     }
 
     static JsonObject choice(String key, long amount, int nativeChance, String match) {
