@@ -17,11 +17,12 @@ import static com.neonei.exporter.capture.CaptureRows.object;
 final class GeneticsDomainCollector {
     private static final String SPECIES = "genetics_species", MUTATIONS = "genetics_mutations";
 
-    void collect(CaptureSession session, ItemFluidCollector.CapturedCatalog catalog) throws Exception {
+    void collect(CaptureSession session, ItemFluidCollector.CapturedCatalog catalog, boolean localeOnly)
+            throws Exception {
         Map<String, ISpeciesRoot> roots = session.game(rows -> rows.attempt(SPECIES, "Forestry", -1, "roots",
                 () -> new TreeMap<>(AlleleManager.alleleRegistry.getSpeciesRoot()), Collections.emptyMap()));
         Map<String, Set<String>> catalogSpeciesLinks = new HashMap<>();
-        session.batches("genetics_catalog_links", catalog.items().size(), 1024, (index, rows) -> {
+        if (!localeOnly) session.batches("genetics_catalog_links", catalog.items().size(), 1024, (index, rows) -> {
             var target = catalog.items().get(index);
             for (var root : roots.entrySet()) rows.attempt(SPECIES, root.getKey(), index, "catalog_member", () -> {
                 linkCatalogMember(root.getKey(), root.getValue(), target, catalogSpeciesLinks);
@@ -34,20 +35,28 @@ final class GeneticsDomainCollector {
             Map<String, Set<String>> speciesLinks = new TreeMap<>();
             List<IAllele[]> templates = session.game(rows -> rows.attempt(SPECIES, uid, -1, "templates",
                     () -> new ArrayList<>(new TreeMap<>(root.getGenomeTemplates()).values()), Collections.emptyList()));
-            session.batches(SPECIES, templates.size(), 32, (index, rows) -> {
-                JsonObject row = rows.attempt(SPECIES, uid, index, "species",
-                        () -> species(uid, root, templates.get(index).clone(), catalogSpeciesLinks, speciesLinks, rows),
-                        null);
-                if (row != null) rows.domain(SPECIES, row);
-            });
+            session.batches(SPECIES, templates.size(), localeOnly ? 512 : 32, (index, rows) ->
+                rows.attempt(SPECIES, uid, index, "species", () -> {
+                    IAllele[] template = templates.get(index);
+                    IAlleleSpecies allele = speciesAllele(template, root.getKaryotypeKey().ordinal());
+                    JsonArray tooltip = new JsonArray();
+                    if (localeOnly) DomainRows.locale(rows, SPECIES, uid + ":" + allele.getUID(),
+                            allele.getName(), tooltip);
+                    else DomainRows.emit(rows, species(uid, root, template, allele, catalogSpeciesLinks,
+                            speciesLinks, rows), tooltip);
+                    return null;
+                }, null));
             List<IMutation> mutations = session.game(rows -> rows.attempt(MUTATIONS, uid, -1, "mutations",
                     () -> new ArrayList<>(root.getMutations(false)), Collections.emptyList()));
             Map<String, Integer> ids = new HashMap<>();
-            session.batches(MUTATIONS, mutations.size(), 32, (index, rows) -> {
-                JsonObject row = rows.attempt(MUTATIONS, uid, index, "mutation",
-                        () -> mutation(uid, root, mutations.get(index), speciesLinks, ids), null);
-                if (row != null) rows.domain(MUTATIONS, row);
-            });
+            session.batches(MUTATIONS, mutations.size(), localeOnly ? 512 : 32, (index, rows) ->
+                rows.attempt(MUTATIONS, uid, index, "mutation", () -> {
+                    IMutation mutation = mutations.get(index);
+                    MutationLabel label = mutationLabel(uid, root, mutation, ids);
+                    if (localeOnly) DomainRows.locale(rows, MUTATIONS, label.id(), label.name(), label.conditions());
+                    else DomainRows.emit(rows, label.record(uid, mutation, speciesLinks), label.conditions());
+                    return null;
+                }, null));
         }
     }
 
@@ -61,10 +70,9 @@ final class GeneticsDomainCollector {
             links.computeIfAbsent(rootUid + ":" + primary.getUID(), ignored -> new TreeSet<>()).add(target.catalogKey());
     }
 
-    private static JsonObject species(String rootUid, ISpeciesRoot root, IAllele[] template,
+    private static JsonObject species(String rootUid, ISpeciesRoot root, IAllele[] template, IAlleleSpecies allele,
                                      Map<String, Set<String>> catalogSpeciesLinks,
                                      Map<String, Set<String>> speciesLinks, CaptureRows rows) throws Exception {
-        IAlleleSpecies allele = speciesAllele(template, root.getKaryotypeKey().ordinal());
         String uid = allele.getUID(), id = rootUid + ":" + uid;
         IIndividual member = rows.attempt(SPECIES, id, -1, "individual",
                 () -> root.templateAsIndividual(template.clone()), null);
@@ -163,20 +171,26 @@ final class GeneticsDomainCollector {
         }, null);
     }
 
-    static JsonObject mutation(String rootUid, ISpeciesRoot root, IMutation mutation,
-                               Map<String, Set<String>> speciesLinks, Map<String, Integer> ids) {
+    static MutationLabel mutationLabel(String rootUid, ISpeciesRoot root, IMutation mutation, Map<String, Integer> ids) {
         IAlleleSpecies a = mutation.getAllele0(), b = mutation.getAllele1();
         IAlleleSpecies result = speciesAllele(mutation.getTemplate(), root.getKaryotypeKey().ordinal());
         String id = DomainRows.unique(rootUid + ":" + a.getUID() + "+" + b.getUID() + "->" + result.getUID(), ids);
-        Set<String> links = new TreeSet<>();
-        for (IAlleleSpecies species : Arrays.asList(a, b, result))
-            links.addAll(speciesLinks.getOrDefault(species.getUID(), Collections.emptySet()));
-        String name = a.getName() + " + " + b.getName() + " -> " + result.getName();
-        Collection<String> conditions = mutation.getSpecialConditions();
-        return DomainRows.record(MUTATIONS, id, name, id + " " + name + " " + String.valueOf(conditions), links,
-                object("root", rootUid, "parent0", a.getUID(), "parent1", b.getUID(), "result", result.getUID(),
-                        "parent0Name", a.getName(), "parent1Name", b.getName(), "resultName", result.getName(),
-                        "baseChance", mutation.getBaseChance(), "secret", mutation.isSecret(),
-                        "conditions", DomainRows.strings(conditions)));
+        return new MutationLabel(id, a.getUID(), b.getUID(), result.getUID(), a.getName(), b.getName(), result.getName(),
+                DomainRows.strings(mutation.getSpecialConditions()));
+    }
+
+    record MutationLabel(String id, String parent0, String parent1, String result,
+                         String parent0Name, String parent1Name, String resultName, JsonArray conditions) {
+        String name() { return parent0Name + " + " + parent1Name + " -> " + resultName; }
+
+        JsonObject record(String rootUid, IMutation mutation, Map<String, Set<String>> speciesLinks) {
+            Set<String> links = new TreeSet<>();
+            for (String species : Arrays.asList(parent0, parent1, result))
+                links.addAll(speciesLinks.getOrDefault(species, Collections.emptySet()));
+            return DomainRows.record(MUTATIONS, id, name(), id + " " + name() + " " + conditions, links,
+                    object("root", rootUid, "parent0", parent0, "parent1", parent1, "result", result,
+                            "parent0Name", parent0Name, "parent1Name", parent1Name, "resultName", resultName,
+                            "baseChance", mutation.getBaseChance(), "secret", mutation.isSecret(), "conditions", conditions));
+        }
     }
 }

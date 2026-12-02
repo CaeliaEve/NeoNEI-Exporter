@@ -29,24 +29,34 @@ import static com.neonei.exporter.capture.CaptureRows.object;
 final class StructureDomainCollector {
     private static final String DOMAIN = "structures";
 
-    void collect(CaptureSession session) throws Exception {
+    void collect(CaptureSession session, boolean localeOnly) throws Exception {
         IMetaTileEntity[] machines = session.game(rows -> GregTechAPI.METATILEENTITIES.clone());
-        session.batches(DOMAIN, machines.length, 64, (id, rows) -> {
-            if (!(machines[id] instanceof IConstructable)) return;
-            JsonObject row = rows.attempt(DOMAIN, "gregtech", id, "controller",
-                    () -> controller(id, machines[id], rows), null);
-            if (row != null) rows.domain(DOMAIN, row);
+        int[] ids = java.util.stream.IntStream.range(0, machines.length)
+                .filter(id -> machines[id] instanceof IConstructable).toArray();
+        session.batches(DOMAIN, ids.length, localeOnly ? 512 : 64, (index, rows) -> {
+            int id = ids[index];
+            rows.attempt(DOMAIN, "gregtech", id, "controller", () -> {
+                controller(id, machines[id], rows, localeOnly);
+                return null;
+            }, null);
         });
     }
 
-    private static JsonObject controller(int id, IMetaTileEntity machine, CaptureRows rows) throws Exception {
+    private static void controller(int id, IMetaTileEntity machine, CaptureRows rows, boolean localeOnly)
+            throws Exception {
         ItemStack controller = machine.getStackForm(1).copy();
+        String recordId = Integer.toString(id);
+        String name = rows.attempt(DOMAIN, recordId, id, "name", () -> controller.copy().getDisplayName(), recordId);
+        ItemStack trigger = new ItemStack(StructureLibAPI.getDefaultHologramItem(), 1);
+        String[] description = rows.attempt(DOMAIN, recordId, id, "description",
+                () -> ((IConstructable) machine).getStructureDescription(trigger.copy()), new String[0]);
+        JsonArray tooltip = DomainRows.strings(description);
+        if (localeOnly) {
+            DomainRows.locale(rows, DOMAIN, recordId, name, tooltip);
+            return;
+        }
         Set<String> links = new LinkedHashSet<>();
         String key = DomainRows.link(links, controller);
-        String name = rows.attempt(DOMAIN, key, id, "name", () -> controller.copy().getDisplayName(), key);
-        ItemStack trigger = new ItemStack(StructureLibAPI.getDefaultHologramItem(), 1);
-        String[] description = rows.attempt(DOMAIN, key, id, "description",
-                () -> ((IConstructable) machine).getStructureDescription(trigger.copy()), new String[0]);
         JsonObject preview = Loader.isModLoaded("blockrenderer6343")
                 ? rows.attempt(DOMAIN, key, id, "preview", () -> preview(id, machine, controller, trigger), null) : null;
         JsonObject data = preview == null ? failedPreview() : preview;
@@ -54,9 +64,9 @@ final class StructureDomainCollector {
             links.add(count.getAsJsonObject().get("item").getAsString());
         data.addProperty("mteId", id);
         data.addProperty("controller", key);
-        data.add("description", DomainRows.strings(description));
-        return DomainRows.record(DOMAIN, Integer.toString(id), name, name + " " + key + " "
-                + DomainRows.strings(description), links, data);
+        data.add("description", tooltip);
+        DomainRows.emit(rows, DomainRows.record(DOMAIN, recordId, name, name + " " + key + " " + tooltip,
+                links, data), tooltip);
     }
 
     static JsonObject failedPreview() {

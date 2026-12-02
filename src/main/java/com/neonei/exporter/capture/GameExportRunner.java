@@ -32,16 +32,14 @@ public final class GameExportRunner implements ExportRunner {
         try (DumpWriter writer = new DumpWriter(ctx.outputDir(), ctx.mode(), start.state().locale(), start.environment())) {
             CaptureSession session = new CaptureSession(ctx, writer, start.state());
             switch (ctx.mode()) {
-                case LOCALE -> new LocaleCollector().collect(session, recipes);
+                case LOCALE -> {
+                    new LocaleCollector().collect(session, recipes);
+                    collectDomains(session, null, true);
+                }
                 case DATA, ALL -> {
                     var catalog = new ItemFluidCollector().collect(session);
                     recipes.collect(session, false);
-                    new GtDomainCollector().collect(session);
-                    if (Loader.isModLoaded("Thaumcraft")) new ThaumcraftDomainCollector().collect(session, catalog);
-                    if (Loader.isModLoaded("Forestry")) new GeneticsDomainCollector().collect(session, catalog);
-                    if (Loader.isModLoaded("gregtech")) new GtOreVeinCollector().collect(session);
-                    if (Loader.isModLoaded("structurelib") && Loader.isModLoaded("gregtech"))
-                        new StructureDomainCollector().collect(session);
+                    collectDomains(session, catalog, false);
                     if (ctx.mode() == ExportMode.ALL) {
                         recipes.collectIconTargets(session, catalog);
                         new IconCollector().collect(session, catalog);
@@ -58,6 +56,17 @@ public final class GameExportRunner implements ExportRunner {
             session.progress("finish", 1, 1);
             writer.finish();
         }
+    }
+
+    private static void collectDomains(CaptureSession session, ItemFluidCollector.CapturedCatalog catalog,
+                                       boolean localeOnly) throws Exception {
+        if (Loader.isModLoaded("gregtech")) {
+            new GtDomainCollector().collect(session, localeOnly);
+            new GtOreVeinCollector().collect(session, localeOnly);
+            if (Loader.isModLoaded("structurelib")) new StructureDomainCollector().collect(session, localeOnly);
+        }
+        if (Loader.isModLoaded("Thaumcraft")) new ThaumcraftDomainCollector().collect(session, catalog, localeOnly);
+        if (Loader.isModLoaded("Forestry")) new GeneticsDomainCollector().collect(session, catalog, localeOnly);
     }
 
     public JsonObject status(ClientTaskQueue tasks, ExportJobManager jobs) {

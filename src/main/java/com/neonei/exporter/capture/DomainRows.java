@@ -15,6 +15,16 @@ import static com.neonei.exporter.capture.CaptureRows.object;
 
 /** Small, deterministic wire helpers shared by optional domain collectors. */
 final class DomainRows {
+    static void locale(CaptureRows rows, String domain, String id, String name, JsonArray tooltip) {
+        rows.locale("domain", domain + ":" + id, name == null || name.isEmpty() ? id : name, tooltip);
+    }
+
+    static void emit(CaptureRows rows, JsonObject row, JsonArray tooltip) {
+        String domain = row.get("domain").getAsString();
+        rows.domain(domain, row);
+        locale(rows, domain, row.get("id").getAsString(), row.get("name").getAsString(), tooltip);
+    }
+
     static JsonObject record(String domain, String id, String name, String search, Set<String> links, JsonObject data) {
         return object("domain", domain, "id", id, "name", name == null || name.isEmpty() ? id : name,
                 "searchText", search, "linkedItems", strings(links), "data", data);

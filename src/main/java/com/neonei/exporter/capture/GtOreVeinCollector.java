@@ -21,19 +21,33 @@ import static com.neonei.exporter.capture.CaptureRows.object;
 final class GtOreVeinCollector {
     private static final String DOMAIN = "gt_oreveins";
 
-    void collect(CaptureSession session) throws Exception {
+    void collect(CaptureSession session, boolean localeOnly) throws Exception {
         List<WorldgenGTOreLayer> veins = session.game(rows -> rows.attempt(DOMAIN, "gregtech", -1, "registry", () -> {
             List<WorldgenGTOreLayer> result = new ArrayList<>(WorldgenGTOreLayer.sList);
             result.sort(Comparator.comparing(vein -> vein.mWorldGenName));
             return result;
         }, Collections.emptyList()));
-        session.batches(DOMAIN, veins.size(), 32, (index, rows) -> {
-            JsonObject row = rows.attempt(DOMAIN, "gregtech", index, "ore_vein", () -> vein(veins.get(index), rows), null);
-            if (row != null) rows.domain(DOMAIN, row);
-        });
+        session.batches(DOMAIN, veins.size(), localeOnly ? 256 : 32, (index, rows) ->
+                rows.attempt(DOMAIN, "gregtech", index, "ore_vein", () -> {
+                    WorldgenGTOreLayer vein = veins.get(index);
+                    String id = vein.mWorldGenName;
+                    String name = rows.attempt(DOMAIN, id, index, "localized_name", () -> localizedName(vein), id);
+                    JsonArray tooltip = new JsonArray();
+                    if (localeOnly) DomainRows.locale(rows, DOMAIN, id, name, tooltip);
+                    else DomainRows.emit(rows, vein(vein, name, rows), tooltip);
+                    return null;
+                }, null));
     }
 
-    private static JsonObject vein(WorldgenGTOreLayer vein, CaptureRows rows) throws Exception {
+    private static String localizedName(WorldgenGTOreLayer vein) {
+        String id = vein.mWorldGenName;
+        for (OreMixes mix : OreMixes.values())
+            if (id.equals(mix.oreMixBuilder.oreMixName)) return mix.oreMixBuilder.getLocalizedName();
+        if (StatCollector.canTranslate(id)) return StatCollector.translateToLocal(id);
+        return vein.mPrimary == null ? id : vein.mPrimary.getLocalizedName();
+    }
+
+    private static JsonObject vein(WorldgenGTOreLayer vein, String name, CaptureRows rows) throws Exception {
         String id = vein.mWorldGenName;
         Set<String> links = new TreeSet<>();
         JsonObject primary = material(vein.mPrimary, links, rows, id, 0);
@@ -44,12 +58,6 @@ final class GtOreVeinCollector {
         Set<String> allowed = new TreeSet<>(vein.getAllowedDimensions());
         for (String dimension : allowed)
             dimensions.add(object("id", dimension, "minY", vein.getMinY(dimension), "maxY", vein.getMaxY(dimension)));
-        String name = rows.attempt(DOMAIN, id, -1, "localized_name", () -> {
-            for (OreMixes mix : OreMixes.values())
-                if (id.equals(mix.oreMixBuilder.oreMixName)) return mix.oreMixBuilder.getLocalizedName();
-            if (StatCollector.canTranslate(id)) return StatCollector.translateToLocal(id);
-            return primary == null ? id : primary.get("name").getAsString();
-        }, id);
         return DomainRows.record(DOMAIN, id, name, id + " " + name + " " + allowed + " "
                         + primary + " " + secondary + " " + between + " " + sporadic, links,
                 object("minY", vein.getMinY(""), "maxY", vein.getMaxY(""), "weight", vein.mWeight,

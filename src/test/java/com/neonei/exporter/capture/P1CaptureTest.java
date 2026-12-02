@@ -208,7 +208,7 @@ class P1CaptureTest {
                 "getSpecialConditions", List.of("Warm", "Moon")));
         Map<String, Set<String>> links = Map.of("a", Set.of("a@0", "shared@0"), "b", Set.of("shared@0"), "c", Set.of("c@0"));
         Map<String, Integer> ids = new HashMap<>();
-        JsonObject row = GeneticsDomainCollector.mutation("root", root, mutation, links, ids);
+        JsonObject row = GeneticsDomainCollector.mutationLabel("root", root, mutation, ids).record("root", mutation, links);
         assertEquals("root:a+b->c", row.get("id").getAsString());
         assertEquals("Alpha + Beta -> Child", row.get("name").getAsString());
         assertEquals(new JsonParser().parse("[\"a@0\",\"c@0\",\"shared@0\"]"), row.get("linkedItems"));
@@ -217,7 +217,7 @@ class P1CaptureTest {
         assertTrue(data.get("secret").getAsBoolean());
         assertEquals("Child", data.get("resultName").getAsString());
         assertEquals(2, data.getAsJsonArray("conditions").size());
-        assertEquals("root:a+b->c#2", GeneticsDomainCollector.mutation("root", root, mutation, links, ids).get("id").getAsString());
+        assertEquals("root:a+b->c#2", GeneticsDomainCollector.mutationLabel("root", root, mutation, ids).id());
     }
 
     @Test void previewBudgetRejectsCoordinatesDeadlineAndOperationOverrun() {
@@ -266,6 +266,28 @@ class P1CaptureTest {
     @Test void domainIsolationPropagatesCancellation() {
         assertThrows(CancellationException.class, () -> new CaptureRows("en_US").attempt("structures", "controller", 0,
                 "preview", () -> { throw new CancellationException(); }, null));
+    }
+
+    @Test void domainLocalesUseTheSameWireIdentityInEveryExportMode(@TempDir Path dir) throws Exception {
+        String id = "bee:a+b->c#2";
+        var tooltip = DomainRows.strings(List.of("夜晚"));
+        for (ExportMode mode : List.of(ExportMode.DATA, ExportMode.ALL, ExportMode.LOCALE)) {
+            Path output = dir.resolve(mode.name());
+            try (DumpWriter writer = new DumpWriter(output, mode, "zh_CN", new JsonObject())) {
+                CaptureRows rows = new CaptureRows("zh_CN");
+                if (mode == ExportMode.LOCALE) DomainRows.locale(rows, "genetics_mutations", id, "蜜蜂", tooltip);
+                else DomainRows.emit(rows, DomainRows.record("genetics_mutations", id, "蜜蜂", "", Set.of(),
+                        new JsonObject()), tooltip);
+                rows.flush(writer);
+                writer.finish();
+            }
+            assertEquals(mode != ExportMode.LOCALE, Files.exists(output.resolve("domains/genetics_mutations.jsonl.gz")));
+            try (var input = new InputStreamReader(new GZIPInputStream(
+                    Files.newInputStream(output.resolve("locales/zh_CN.jsonl.gz"))), StandardCharsets.UTF_8)) {
+                assertEquals(CaptureRows.object("kind", "domain", "key", "genetics_mutations:" + id,
+                        "name", "蜜蜂", "tooltip", tooltip), new JsonParser().parse(input));
+            }
+        }
     }
 
     private static IAlleleSpecies allele(String uid, String name) {

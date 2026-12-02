@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.crafting.IRecipe;
+import net.minecraft.util.StatCollector;
 import net.minecraftforge.oredict.OreDictionary;
 import thaumcraft.api.ThaumcraftApi;
 import thaumcraft.api.aspects.Aspect;
@@ -32,8 +33,8 @@ import static com.neonei.exporter.capture.CaptureRows.object;
 final class ThaumcraftDomainCollector {
     private static final String ASPECTS = "tc4_aspects", RESEARCH = "tc4_research";
 
-    void collect(CaptureSession session, ItemFluidCollector.CapturedCatalog catalog) throws Exception {
-        Map<String, Set<String>> links = new TreeMap<>();
+    private static void collectItemAspects(CaptureSession session, ItemFluidCollector.CapturedCatalog catalog,
+                                           Map<String, Set<String>> links) throws Exception {
         Map<List<?>, AspectList> grouped = session.game(rows -> groupedTags(ThaumcraftApi.objectTags));
         // Registry lookups are cheap; keep the normal tick deadline without a low per-tick item ceiling.
         session.batches("tc4_item_aspects", catalog.items().size(), 4096, (index, rows) ->
@@ -48,22 +49,36 @@ final class ThaumcraftDomainCollector {
                         linkAspects(links, key, container.getAspects(safe.copy()));
                     return null;
                 }, null));
+    }
+
+    void collect(CaptureSession session, ItemFluidCollector.CapturedCatalog catalog, boolean localeOnly)
+            throws Exception {
+        Map<String, Set<String>> links = new TreeMap<>();
+        if (!localeOnly) collectItemAspects(session, catalog, links);
         List<Aspect> aspects = session.game(rows -> rows.attempt(ASPECTS, "Thaumcraft", -1, "registry",
                 () -> new ArrayList<>(new TreeMap<>(Aspect.aspects).values()), Collections.emptyList()));
-        session.batches(ASPECTS, aspects.size(), 64, (index, rows) -> {
-            JsonObject row = rows.attempt(ASPECTS, "Thaumcraft", index, "aspect", () -> {
+        session.batches(ASPECTS, aspects.size(), 128, (index, rows) ->
+            rows.attempt(ASPECTS, "Thaumcraft", index, "aspect", () -> {
                 Aspect a = aspects.get(index);
-                Set<String> items = links.getOrDefault(a.getTag(), Collections.emptySet());
+                String tag = a.getTag();
+                String description = a.getLocalizedDescription();
+                // getName only capitalizes the tag. The tc.aspect.<tag> key is the translated label.
+                String name = StatCollector.canTranslate("tc.aspect." + tag) ? description : a.getName();
+                JsonArray tooltip = DomainRows.strings(new String[]{description});
+                if (localeOnly) {
+                    DomainRows.locale(rows, ASPECTS, tag, name, tooltip);
+                    return null;
+                }
+                Set<String> items = links.getOrDefault(tag, Collections.emptySet());
                 List<String> components = new ArrayList<>();
                 if (a.getComponents() != null) for (Aspect c : a.getComponents()) if (c != null) components.add(c.getTag());
-                return DomainRows.record(ASPECTS, a.getTag(), a.getName(), a.getTag() + " " + a.getName() + " "
-                        + a.getLocalizedDescription() + " " + String.join(" ", components), items,
-                        object("tag", a.getTag(), "color", DomainRows.color(a.getColor()), "primal", a.isPrimal(),
-                                "components", DomainRows.strings(components), "description", a.getLocalizedDescription(),
-                                "itemCount", items.size()));
-            }, null);
-            if (row != null) rows.domain(ASPECTS, row);
-        });
+                DomainRows.emit(rows, DomainRows.record(ASPECTS, tag, name,
+                        tag + " " + name + " " + description + " " + String.join(" ", components), items,
+                        object("tag", tag, "color", DomainRows.color(a.getColor()), "primal", a.isPrimal(),
+                                "components", DomainRows.strings(components), "description", description,
+                                "itemCount", items.size())), tooltip);
+                return null;
+            }, null));
         List<ResearchItem> research = session.game(rows -> rows.attempt(RESEARCH, "Thaumcraft", -1, "registry", () -> {
             List<ResearchItem> result = new ArrayList<>();
             for (var category : new TreeMap<>(ResearchCategories.researchCategories).entrySet()) {
@@ -74,11 +89,15 @@ final class ThaumcraftDomainCollector {
             }
             return result;
         }, Collections.emptyList()));
-        session.batches(RESEARCH, research.size(), 32, (index, rows) -> {
-            JsonObject row = rows.attempt(RESEARCH, "Thaumcraft", index, "research",
-                    () -> research(research.get(index), rows), null);
-            if (row != null) rows.domain(RESEARCH, row);
-        });
+        session.batches(RESEARCH, research.size(), localeOnly ? 512 : 32, (index, rows) ->
+            rows.attempt(RESEARCH, "Thaumcraft", index, "research", () -> {
+                ResearchItem r = research.get(index);
+                String name = r.getName(), text = r.getText();
+                JsonArray tooltip = DomainRows.strings(new String[]{text});
+                if (localeOnly) DomainRows.locale(rows, RESEARCH, r.key, name, tooltip);
+                else DomainRows.emit(rows, research(r, name, text, rows), tooltip);
+                return null;
+            }, null));
     }
 
     // Thaumcraft also allows object tags registered against an array of metadata values.
@@ -108,7 +127,7 @@ final class ThaumcraftDomainCollector {
         }
     }
 
-    private static JsonObject research(ResearchItem r, CaptureRows rows) throws Exception {
+    private static JsonObject research(ResearchItem r, String name, String text, CaptureRows rows) throws Exception {
         Set<String> links = new TreeSet<>();
         rows.attempt(RESEARCH, r.key, -1, "icon", () -> DomainRows.link(links, r.icon_item), null);
         ResearchPage[] pages = r.getPages();
@@ -124,8 +143,8 @@ final class ThaumcraftDomainCollector {
         }
         JsonArray aspects = new JsonArray();
         for (var a : aspectMap(r.tags).entrySet()) aspects.add(object("tag", a.getKey(), "amount", a.getValue()));
-        return DomainRows.record(RESEARCH, r.key, r.getName(), r.key + " " + r.getName() + " " + r.category + " "
-                + r.getText(), links, object("key", r.key, "category", r.category,
+        return DomainRows.record(RESEARCH, r.key, name, r.key + " " + name + " " + r.category + " "
+                + text, links, object("key", r.key, "category", r.category,
                 "categoryName", ResearchCategories.getCategoryName(r.category), "parents", DomainRows.strings(r.parents),
                 "parentsHidden", DomainRows.strings(r.parentsHidden), "siblings", DomainRows.strings(r.siblings),
                 "complexity", r.getComplexity(), "stub", r.isStub(), "special", r.isSpecial(), "hidden", r.isHidden(),
