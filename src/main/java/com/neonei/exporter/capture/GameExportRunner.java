@@ -8,6 +8,7 @@ import com.neonei.exporter.job.ExportJobManager;
 import com.neonei.exporter.job.ExportMode;
 import com.neonei.exporter.job.ExportRunner;
 import com.neonei.exporter.runtime.ClientTaskQueue;
+import cpw.mods.fml.common.Loader;
 
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
@@ -36,6 +37,11 @@ public final class GameExportRunner implements ExportRunner {
                     var catalog = new ItemFluidCollector().collect(session);
                     recipes.collect(session, false);
                     new GtDomainCollector().collect(session);
+                    if (Loader.isModLoaded("Thaumcraft")) new ThaumcraftDomainCollector().collect(session, catalog);
+                    if (Loader.isModLoaded("Forestry")) new GeneticsDomainCollector().collect(session, catalog);
+                    if (Loader.isModLoaded("gregtech")) new GtOreVeinCollector().collect(session);
+                    if (Loader.isModLoaded("structurelib") && Loader.isModLoaded("gregtech"))
+                        new StructureDomainCollector().collect(session);
                     if (ctx.mode() == ExportMode.ALL) {
                         recipes.collectIconTargets(session, catalog);
                         new IconCollector().collect(session, catalog);

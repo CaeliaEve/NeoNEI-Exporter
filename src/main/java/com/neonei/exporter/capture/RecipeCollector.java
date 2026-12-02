@@ -149,7 +149,10 @@ final class RecipeCollector {
 
     private static Handler describe(ICraftingHandler handler, int index, CaptureRows.FailureSink diagnose)
             throws Exception {
-        RecipeAdapter adapter = VANILLA.supports(handler) ? VANILLA : GENERIC;
+        RecipeAdapter adapter = VANILLA.supports(handler) ? VANILLA : optionalAdapter(handler);
+        if (Loader.isModLoaded("Thaumcraft") && TcRecipeAdapter.INSTANCE.supports(handler)) {
+            adapter = TcRecipeAdapter.INSTANCE;
+        }
         if (Loader.isModLoaded("gregtech") && GtRecipeAdapter.INSTANCE.supports(handler)) {
             adapter = GtRecipeAdapter.INSTANCE;
         }
@@ -159,6 +162,18 @@ final class RecipeCollector {
                 ? StatCollector.translateToLocal(id) : handler.getRecipeName(), diagnose, id);
         return new Handler(handler, adapter, id, handler.getClass().getName(),
                 name == null || name.isEmpty() ? id : name, index);
+    }
+
+    private static RecipeAdapter optionalAdapter(ICraftingHandler handler) {
+        if (Loader.isModLoaded("Forestry") && ForestryRecipeAdapter.INSTANCE.supports(handler))
+            return ForestryRecipeAdapter.INSTANCE;
+        if (Loader.isModLoaded("EnderIO") && EnderIoRecipeAdapter.INSTANCE.supports(handler))
+            return EnderIoRecipeAdapter.INSTANCE;
+        if (Loader.isModLoaded("Botania") && BotaniaRecipeAdapter.INSTANCE.supports(handler))
+            return BotaniaRecipeAdapter.INSTANCE;
+        if (Loader.isModLoaded("TConstruct") && TConstructRecipeAdapter.INSTANCE.supports(handler))
+            return TConstructRecipeAdapter.INSTANCE;
+        return GENERIC;
     }
 
     private static JsonObject category(Handler handler, CaptureRows rows) throws Exception {

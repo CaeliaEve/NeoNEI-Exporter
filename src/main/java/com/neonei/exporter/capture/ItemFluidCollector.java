@@ -22,7 +22,8 @@ import static com.neonei.exporter.capture.CaptureRows.object;
 import static com.neonei.exporter.io.DumpWriter.Section.*;
 
 final class ItemFluidCollector {
-    record IconTarget<T>(String iconKey, T value, T fallback) {
+    record IconTarget<T>(String iconKey, T value, T fallback, String catalogKey) {
+        IconTarget(String iconKey, T value, T fallback) { this(iconKey, value, fallback, null); }
         IconTarget(String iconKey, T value) { this(iconKey, value, null); }
     }
 
@@ -55,11 +56,11 @@ final class ItemFluidCollector {
                 }
             }
             if (locale && safe != null) StackSerializer.itemLocale(ref, safe, index, rows);
-            if (icons) {
+            if (icons || (data && safe != null)) {
                 ItemStack copy = rows.attempt("icons", ref.key(), index, "copy_stack", stack::copy, null);
                 if (copy != null) {
                     copy.stackSize = 1;
-                    catalog.items().add(new IconTarget<>(ref.iconKey(), copy));
+                    catalog.items().add(new IconTarget<>(ref.iconKey(), copy, null, ref.key()));
                 }
             }
         });

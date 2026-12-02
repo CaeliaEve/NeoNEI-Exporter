@@ -38,6 +38,16 @@ final class RecipeEmitContext {
     }
 
     @FunctionalInterface
+    interface Enrichment {
+        void project(int index, RecipeRow row, CaptureRows rows) throws Exception;
+    }
+
+    void emit(int count, Enrichment step) throws Exception {
+        session.batches("recipes: " + category, count, 128,
+                (index, rows) -> emit(index, rows, row -> step.project(index, row, rows)));
+    }
+
+    @FunctionalInterface
     private interface RowStep {
         void project(RecipeRow row) throws Exception;
     }

@@ -3,10 +3,11 @@ package com.neonei.exporter.capture;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
+import net.minecraftforge.fluids.FluidStack;
 
 import static com.neonei.exporter.capture.CaptureRows.object;
 
-/** The wire projection shared by the three adapters. */
+/** The wire projection shared by recipe adapters. */
 final class RecipeRow {
     private static final String[] TIERS = {
             "ULV", "LV", "MV", "HV", "EV", "IV", "LuV", "ZPM", "UV", "UHV", "UEV", "UIV", "UMV", "UXV", "MAX"
@@ -27,9 +28,42 @@ final class RecipeRow {
     JsonObject json() { return json; }
 
     void power(int duration, int eut) {
-        json.addProperty("durationTicks", duration);
+        duration(duration);
         json.addProperty("euPerTick", eut);
         json.addProperty("voltageTier", voltageTier(eut));
+    }
+
+    void duration(int ticks) { json.addProperty("durationTicks", ticks); }
+
+    private static int nextSlot(JsonArray side) {
+        int slot = 0;
+        for (var entry : side) slot = Math.max(slot, entry.getAsJsonObject().get("slot").getAsInt() + 1);
+        return slot;
+    }
+
+    void fluidInput(Iterable<FluidStack> alternatives) {
+        JsonArray choices = new JsonArray();
+        for (FluidStack fluid : alternatives) {
+            if (fluid == null || fluid.amount <= 0) continue;
+            FluidStack safe = fluid.copy();
+            choices.add(choice(StackSerializer.fluid(safe).key(), safe.amount, 10000, "fluid"));
+        }
+        input(nextSlot(inputs), "fluid", choices);
+    }
+
+    void fluidOutput(FluidStack fluid) {
+        if (fluid == null || fluid.amount <= 0) return;
+        FluidStack safe = fluid.copy();
+        output(nextSlot(outputs), "fluid", StackSerializer.fluid(safe).key(), safe.amount, 10000, "result");
+    }
+
+    void outputChances(float[] fractions) {
+        for (var entry : outputs) {
+            var output = entry.getAsJsonObject();
+            int slot = output.get("slot").getAsInt();
+            if (slot < fractions.length && Float.isFinite(fractions[slot]))
+                output.addProperty("chance", chance(Math.round(fractions[slot] * 10000)));
+        }
     }
 
     void grid(boolean shaped, Integer[] slots) {

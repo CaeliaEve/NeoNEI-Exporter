@@ -1,6 +1,7 @@
 package com.neonei.exporter.capture;
 
 import codechicken.nei.PositionedStack;
+import codechicken.nei.item.ItemFluidDisplay;
 import codechicken.nei.recipe.ICraftingHandler;
 import codechicken.nei.recipe.StackInfo;
 import codechicken.nei.recipe.TemplateRecipeHandler;
@@ -12,11 +13,12 @@ import net.minecraftforge.oredict.OreDictionary;
 
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.function.Predicate;
 
 final class GenericNeiAdapter implements RecipeAdapter {
     private static final boolean HAS_AUXILIARY_STACKS = hasAuxiliaryStacks();
 
-    private record Loaded(ICraftingHandler handler, int count) {}
+    record Loaded(ICraftingHandler handler, int count) {}
 
     @Override public String name() { return "generic_nei"; }
     @Override public boolean supports(ICraftingHandler handler) { return true; }
@@ -33,7 +35,7 @@ final class GenericNeiAdapter implements RecipeAdapter {
         if (loaded != null) emit.emit(loaded.count(), (index, row) -> project(loaded.handler(), index, row));
     }
 
-    private static Loaded load(ICraftingHandler handler, String category, CaptureRows rows) throws Exception {
+    static Loaded load(ICraftingHandler handler, String category, CaptureRows rows) throws Exception {
         // NEI's own all-recipes entry point handles transfer rectangles and gives us a private cache.
         if (handler instanceof TemplateRecipeHandler template) {
             Loaded all = tryLoad(rows, category, template::getAllRecipeHandler);
@@ -56,37 +58,44 @@ final class GenericNeiAdapter implements RecipeAdapter {
         }, null);
     }
 
-    private static void project(ICraftingHandler handler, int index, RecipeRow row) {
-        List<PositionedStack> ingredients = handler.getIngredientStacks(index);
+    static void project(ICraftingHandler handler, int index, RecipeRow row) {
+        project(handler, index, row, handler.getIngredientStacks(index), stack -> true, false);
+    }
+
+    static void project(ICraftingHandler handler, int index, RecipeRow row, List<PositionedStack> ingredients,
+                        Predicate<ItemStack> include, boolean otherStacksAreOutputs) {
         int inputs = 0;
         if (ingredients != null) for (PositionedStack ingredient : ingredients) {
-            positionedInput(row, inputs++, ingredient, false);
+            positionedInput(row, inputs++, ingredient, false, include);
         }
         PositionedStack result = handler.getResultStack(index);
         List<PositionedStack> others = handler.getOtherStacks(index);
         List<PositionedStack> auxiliary;
-        if (result != null) {
+        if (result != null && !otherStacksAreOutputs) {
             positionedOutput(row, 0, result);
             auxiliary = others;
         } else {
-            int slot = 0;
+            if (result != null) positionedOutput(row, 0, result);
+            int slot = result == null ? 0 : 1;
             if (others != null) for (PositionedStack output : others) positionedOutput(row, slot++, output);
-            auxiliary = HAS_AUXILIARY_STACKS ? handler.getAuxiliaryStacks(index) : null;
+            auxiliary = !otherStacksAreOutputs && HAS_AUXILIARY_STACKS ? handler.getAuxiliaryStacks(index) : null;
         }
         // NEI exposes fuel and catalysts without a consumption rule. Keep them visible without inventing costs.
         if (auxiliary != null) for (PositionedStack stack : auxiliary) {
-            positionedInput(row, inputs++, stack, true);
+            positionedInput(row, inputs++, stack, true, include);
         }
     }
 
-    private static void positionedInput(RecipeRow row, int slot, PositionedStack input, boolean auxiliary) {
+    private static void positionedInput(RecipeRow row, int slot, PositionedStack input, boolean auxiliary,
+                                        Predicate<ItemStack> include) {
         if (input == null) return;
         JsonArray items = new JsonArray();
         JsonArray fluids = new JsonArray();
         ItemStack[] variants = input.items;
         if (variants == null || variants.length == 0) variants = new ItemStack[]{input.item};
         for (ItemStack stack : variants) {
-            if (stack == null) continue;
+            if (stack == null || !include.test(stack)) continue;
+            stack = stack.copy();
             FluidStack fluid = displayFluid(stack);
             int chance = auxiliary ? 0 : input.getChance();
             if (fluid != null) fluids.add(RecipeRow.choice(StackSerializer.fluid(fluid).key(), fluid.amount,
@@ -114,6 +123,7 @@ final class GenericNeiAdapter implements RecipeAdapter {
             }
         }
         if (stack == null) return;
+        stack = stack.copy();
         FluidStack fluid = displayFluid(stack);
         if (fluid != null) row.output(slot, "fluid", StackSerializer.fluid(fluid).key(), fluid.amount,
                 output.getChance(), "result");
@@ -121,6 +131,8 @@ final class GenericNeiAdapter implements RecipeAdapter {
     }
 
     private static FluidStack displayFluid(ItemStack stack) {
+        // Native NEI tanks store the exact amount on their display stack.
+        if (stack.getItem() instanceof ItemFluidDisplay display) return display.getFluid(stack);
         return StackInfo.isFluidDisplayItem(stack) ? StackInfo.getFluid(stack) : null;
     }
 

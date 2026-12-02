@@ -10,7 +10,10 @@ extra["modVersion"] = version.toString()
 repositories {
     maven("https://nexus.gtnewhorizons.com/repository/public/") {
         name = "GTNH Maven"
-        content { includeGroup("com.github.GTNewHorizons") }
+        content {
+            includeGroup("com.github.GTNewHorizons")
+            includeGroup("thaumcraft")
+        }
     }
 }
 
@@ -20,9 +23,19 @@ dependencies {
     compileOnly("com.github.GTNewHorizons:GT5-Unofficial:5.09.54.277:dev") { isTransitive = false }
     compileOnly("com.github.GTNewHorizons:GTNHLib:0.11.58:dev") { isTransitive = false }
     compileOnly("com.github.GTNewHorizons:nei-custom-diagram:1.8.38:dev") { isTransitive = false }
+    compileOnly("thaumcraft:Thaumcraft:1.7.10-4.2.3.5:dev") { isTransitive = false }
+    compileOnly("com.github.GTNewHorizons:ForestryMC:4.11.42:api") { isTransitive = false }
+    compileOnly("com.github.GTNewHorizons:StructureLib:1.4.47:dev") { isTransitive = false }
+    compileOnly("com.github.GTNewHorizons:BlockRenderer6343:1.4.25:dev") { isTransitive = false }
+    compileOnly("com.github.GTNewHorizons:ModularUI2:2.3.97-1.7.10:dev") { isTransitive = false }
 
     testImplementation("org.junit.jupiter:junit-jupiter:5.14.2")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.14.2")
+}
+
+// Optional mod APIs are needed by focused capture tests, never bundled into the exporter.
+configurations.testImplementation {
+    extendsFrom(configurations.compileOnly.get())
 }
 
 // Forge 1.7.10 scans every class in the archive, even multi-release entries.
