@@ -30,8 +30,7 @@ abstract class NeiRecipeEnrichment implements RecipeAdapter {
         var loaded = projection.loaded();
         emit.emit(loaded.count(), (index, row, rows) -> {
             var nei = loaded.handler();
-            GenericNeiAdapter.project(nei, index, row, nei.getIngredientStacks(index), stack -> true,
-                    otherStacksAreOutputs(machine));
+            project(machine, nei, index, row);
             rows.attempt("recipes", emit.category(), index, name() + "_enrichment", () -> {
                 Object cached = ((TemplateRecipeHandler) nei).arecipes.get(index);
                 Object source = projection.sources().isEmpty() ? null : projection.sources().get(index);
@@ -42,6 +41,11 @@ abstract class NeiRecipeEnrichment implements RecipeAdapter {
     }
 
     abstract String machine(String className);
+
+    void project(String machine, ICraftingHandler nei, int index, RecipeRow row) throws Exception {
+        GenericNeiAdapter.project(nei, index, row, nei.getIngredientStacks(index), stack -> true,
+                otherStacksAreOutputs(machine));
+    }
 
     @Override public final boolean supports(ICraftingHandler handler) { return machine(handler.getClass().getName()) != null; }
 

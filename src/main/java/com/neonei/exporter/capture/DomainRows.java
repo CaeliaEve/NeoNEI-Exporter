@@ -9,6 +9,7 @@ import java.util.Collection;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.function.Function;
 
 import static com.neonei.exporter.capture.CaptureRows.object;
@@ -23,6 +24,21 @@ final class DomainRows {
         String domain = row.get("domain").getAsString();
         rows.domain(domain, row);
         locale(rows, domain, row.get("id").getAsString(), row.get("name").getAsString(), tooltip);
+    }
+
+    /** Keep the same locale key even if optional full-record metadata fails. */
+    static void capture(CaptureRows rows, String domain, String id, int index, boolean localeOnly,
+                        Callable<String> localize, CallableRecord build) throws Exception {
+        String name = rows.attempt(domain, id, index, "localized_name", localize, id);
+        JsonObject row = localeOnly ? null
+                : rows.attempt(domain, id, index, "domain_record", () -> build.withName(name), null);
+        if (row == null) locale(rows, domain, id, name, new JsonArray());
+        else emit(rows, row, new JsonArray());
+    }
+
+    @FunctionalInterface
+    interface CallableRecord {
+        JsonObject withName(String name) throws Exception;
     }
 
     static JsonObject record(String domain, String id, String name, String search, Set<String> links, JsonObject data) {

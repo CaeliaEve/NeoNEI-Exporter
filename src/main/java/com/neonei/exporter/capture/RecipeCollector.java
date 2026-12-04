@@ -153,8 +153,10 @@ final class RecipeCollector {
         if (Loader.isModLoaded("Thaumcraft") && TcRecipeAdapter.INSTANCE.supports(handler)) {
             adapter = TcRecipeAdapter.INSTANCE;
         }
-        if (Loader.isModLoaded("gregtech") && GtRecipeAdapter.INSTANCE.supports(handler)) {
-            adapter = GtRecipeAdapter.INSTANCE;
+        if (Loader.isModLoaded("gregtech")) {
+            if (GtRecipeAdapter.INSTANCE.supports(handler)) adapter = GtRecipeAdapter.INSTANCE;
+            else if (GtSpaceExtractionRecipeAdapter.INSTANCE.supports(handler))
+                adapter = GtSpaceExtractionRecipeAdapter.INSTANCE;
         }
         String id = adapter.categoryId(handler);
         boolean gt = "gt5u".equals(adapter.name());
@@ -183,6 +185,9 @@ final class RecipeCollector {
             return BuildCraftRecipeAdapter.INSTANCE;
         if (Loader.isModLoaded("appliedenergistics2") && Ae2RecipeAdapter.INSTANCE.supports(handler))
             return Ae2RecipeAdapter.INSTANCE;
+        if ((Loader.isModLoaded("witchery") || Loader.isModLoaded("WitcheryExtras"))
+                && WitcheryRecipeAdapter.INSTANCE.supports(handler))
+            return WitcheryRecipeAdapter.INSTANCE;
         return GENERIC;
     }
 
