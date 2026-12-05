@@ -50,7 +50,8 @@ import static com.neonei.exporter.capture.CaptureRows.object;
 final class StructureDomainCollector {
     private static final String DOMAIN = "structures";
     private static final int MAX_VOXELS = 16384;
-    private static final long VARIANT_TIME = TimeUnit.MILLISECONDS.toNanos(2500);
+    private static final int MAX_TIERS = 64;
+    private static final long VARIANT_TIME = TimeUnit.SECONDS.toNanos(10);
     private static final Position CONTROLLER_POS = new Position(0, 64, 0);
     private static final Comparator<Position> VOXEL_ORDER =
             Comparator.comparingInt(Position::y).thenComparingInt(Position::z).thenComparingInt(Position::x);
@@ -313,9 +314,9 @@ final class StructureDomainCollector {
 
     static int[] sampleTiers(int maxTier) {
         int max = Math.max(1, maxTier);
-        int[] tiers = new int[Math.min(6, max)];
+        int[] tiers = new int[Math.min(MAX_TIERS, max)];
         for (int i = 0; i < tiers.length; i++)
-            tiers[i] = max <= 6 ? i + 1 : 1 + (int) Math.round(i * (max - 1L) / 5.0);
+            tiers[i] = max <= MAX_TIERS ? i + 1 : 1 + (int) Math.round(i * (max - 1L) / (double) (MAX_TIERS - 1));
         return tiers;
     }
 
@@ -327,6 +328,7 @@ final class StructureDomainCollector {
                                                      RendererTiers lookup, IConstructable prototype,
                                                      PreviewSetup setup, boolean resolveController) throws Exception {
         TierInfo initial = lookup == null ? TierInfo.NONE : lookup.read(prototype);
+        Map<VisualState, JsonArray> modelCache = new HashMap<>();
         Preview first = rows.attempt(DOMAIN, key, index, "preview", () ->
                 inPreviewWorld(gregtech, System.nanoTime() + PreviewBudget.TIMEOUT, world -> {
                     IConstructable placed = setup.place(world);
@@ -338,7 +340,7 @@ final class StructureDomainCollector {
                         tiers = new TierInfo(placedTiers.maxTier(), channels);
                     }
                     BlockSnapshot blocks = rows.attempt(DOMAIN, key, index, "preview",
-                            () -> construct(world, placed, trigger, 1, capturer, rows), null);
+                            () -> construct(world, placed, trigger, 1, capturer, rows, modelCache), null);
                     ItemStack controller = !resolveController ? null : quietly(() -> world.stackAt(CONTROLLER_POS));
                     return new Preview(blocks, tiers, controller);
                 }), null);
@@ -354,7 +356,7 @@ final class StructureDomainCollector {
                     if (System.nanoTime() - deadline >= 0) break;
                     quietly(() -> {
                         BlockSnapshot blocks = inPreviewWorld(gregtech, deadline, world ->
-                                construct(world, setup.place(world), trigger, tier, capturer, rows));
+                                construct(world, setup.place(world), trigger, tier, capturer, rows, modelCache));
                         summary.add(tier, blocks, variantBudget::work);
                         return null;
                     });
@@ -367,12 +369,13 @@ final class StructureDomainCollector {
     }
 
     private static BlockSnapshot construct(PreviewWorld world, IConstructable constructable, ItemStack trigger,
-                                           int tier, BlockModelCapturer capturer, CaptureRows rows) throws Exception {
+                                           int tier, BlockModelCapturer capturer, CaptureRows rows,
+                                           Map<VisualState, JsonArray> modelCache) throws Exception {
         ItemStack tierTrigger = trigger.copy();
         tierTrigger.stackSize = tier;
         constructable.construct(tierTrigger, false);
         world.budget.work();
-        return world.snapshot(capturer, rows);
+        return world.snapshot(capturer, rows, modelCache);
     }
 
     static JsonObject failedPreview() {
@@ -710,14 +713,14 @@ final class StructureDomainCollector {
                     : new ItemStack(item, 1, state.block().getDamageValue(this, p.x(), p.y(), p.z()));
         }
 
-        BlockSnapshot snapshot(BlockModelCapturer capturer, CaptureRows rows) throws Exception {
+        BlockSnapshot snapshot(BlockModelCapturer capturer, CaptureRows rows,
+                               Map<VisualState, JsonArray> captured) throws Exception {
             Map<Position, String> itemKeys = new HashMap<>(blocks.size());
             for (Position p : blocks.keySet()) {
                 ItemStack stack = stackAt(p);
                 itemKeys.put(p, stack == null ? null : StackSerializer.item(stack.copy()).key());
             }
             PreviewAccess access = new PreviewAccess(this);
-            Map<VisualState, JsonArray> captured = new HashMap<>();
             return StructureDomainCollector.snapshot(itemKeys, p -> {
                 State state = blocks.get(p);
                 VisualState key = gregtech && tiles.get(p) instanceof IGregTechTileEntity base

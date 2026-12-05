@@ -147,16 +147,20 @@ class StructureVoxelsTest {
         assertEquals(summary, summarizeBlocks(blocks.reversed(), models));
     }
 
-    @Test void samplesAtMostSixTiersIncludingTheEndpoints() {
+    @Test void samplesAllTiersUpToSixtyFourAndEvenlyAboveTheCap() {
         assertArrayEquals(new int[]{1}, sampleTiers(0));
         assertArrayEquals(new int[]{1}, sampleTiers(1));
         assertArrayEquals(new int[]{1, 2}, sampleTiers(2));
-        assertArrayEquals(new int[]{1, 2, 3, 4, 5, 6}, sampleTiers(6));
-        assertArrayEquals(new int[]{1, 2, 3, 5, 6, 7}, sampleTiers(7));
-        assertArrayEquals(new int[]{1, 4, 6, 9, 11, 14}, sampleTiers(14));
-        assertArrayEquals(new int[]{1, 14, 26, 39, 51, 64}, sampleTiers(64));
-        assertArrayEquals(new int[]{1, 429496730, 858993459, 1288490189, 1717986918, Integer.MAX_VALUE},
-                sampleTiers(Integer.MAX_VALUE));
+        assertArrayEquals(new int[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, sampleTiers(14));
+        int[] full64 = sampleTiers(64);
+        assertEquals(64, full64.length);
+        assertEquals(1, full64[0]);
+        assertEquals(64, full64[63]);
+        int[] capped = sampleTiers(Integer.MAX_VALUE);
+        assertEquals(64, capped.length);
+        assertEquals(1, capped[0]);
+        assertEquals(Integer.MAX_VALUE, capped[63]);
+        for (int i = 1; i < capped.length; i++) assertTrue(capped[i] > capped[i - 1]);
     }
 
     @Test void sharesPaletteAndModelsWhilePreservingTierOneIndicesAndLinkingNewMaterials() throws Exception {
