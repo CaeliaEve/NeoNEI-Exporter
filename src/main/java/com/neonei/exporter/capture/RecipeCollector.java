@@ -178,7 +178,9 @@ final class RecipeCollector {
         return rows.attempt("categories", id, index, "category_icon", () -> {
             var info = GuiRecipeTab.getHandlerInfo(handler);
             ItemStack stack = info == null ? null : info.getItemStack();
-            return stack == null ? null : new CategoryStack(StackSerializer.itemIdentity(stack), stack);
+            if (stack == null) return null;
+            var ref = StackSerializer.catalogItemIdentity(stack);
+            return ref == null ? null : new CategoryStack(ref, stack);
         }, null);
     }
 
@@ -189,10 +191,11 @@ final class RecipeCollector {
         if (stacks == null || stacks.isEmpty()) return List.of();
         List<CategoryStack> result = new ArrayList<>(stacks.size());
         for (PositionedStack catalyst : stacks) {
-            if (catalyst == null || catalyst.item == null) continue;
+            ItemStack stack = catalyst == null ? null : catalyst.item;
+            if (stack == null) continue;
             var ref = rows.attempt("categories", id, index, "catalyst_identity",
-                    () -> StackSerializer.itemIdentity(catalyst.item), null);
-            if (ref != null) result.add(new CategoryStack(ref, catalyst.item));
+                    () -> StackSerializer.catalogItemIdentity(stack), null);
+            if (ref != null) result.add(new CategoryStack(ref, stack));
         }
         return result;
     }

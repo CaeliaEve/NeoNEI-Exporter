@@ -45,18 +45,17 @@ final class ItemFluidCollector {
         Map<Integer, Group> groups = new LinkedHashMap<>();
         session.batches("items", items.size(), 256, (index, rows) -> {
             ItemStack stack = items.get(index);
-            var ref = rows.attempt("items", "NEI", index, "item_identity", () -> StackSerializer.item(stack), null);
+            var ref = rows.attempt("items", "NEI", index, "item_identity",
+                    () -> StackSerializer.catalogItemIdentity(stack), null);
             if (ref == null) return;
             catalog.indexedKeys().add(ref.key());
             // Mod property/name/tooltip callbacks may attach NBT to their argument.
             ItemStack safe = locale ? rows.attempt("items", ref.key(), index, "copy_stack", stack::copy, null) : null;
-            if (data) {
+            if (data && safe != null) {
                 Group group = groupKeys.isEmpty() ? null : rows.attempt("groups", ref.key(), index, "group_membership",
                         () -> group(stack, groupKeys, groups), null);
-                if (safe != null) {
-                    rows.row(ITEMS, StackSerializer.itemRow(ref, safe, index, group == null ? null : group.key, rows));
-                    if (group != null) group.add(ref.key());
-                }
+                rows.row(ITEMS, StackSerializer.itemRow(ref, safe, index, group == null ? null : group.key, rows));
+                if (group != null) group.add(ref.key());
             }
             if (locale && safe != null) StackSerializer.itemLocale(ref, safe, index, rows);
             if (icons || (data && safe != null)) {
@@ -102,7 +101,8 @@ final class ItemFluidCollector {
             for (int member = 0; member < stacks.size(); member++) {
                 session.ctx.checkCancelled();
                 ItemStack stack = stacks.get(member);
-                var ref = rows.attempt("ore_dict", name, member, "ore_member", () -> StackSerializer.item(stack), null);
+                var ref = rows.attempt("ore_dict", name, member, "ore_member",
+                        () -> StackSerializer.catalogItemIdentity(stack), null);
                 if (ref != null) members.add(new JsonPrimitive(ref.key()));
             }
             rows.row(ORE_DICT, object("ore", name, "members", members));

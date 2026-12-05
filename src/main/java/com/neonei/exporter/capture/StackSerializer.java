@@ -1,5 +1,6 @@
 package com.neonei.exporter.capture;
 
+import codechicken.nei.item.ItemFluidDisplay;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -56,9 +57,24 @@ final class StackSerializer {
         else OBSERVER.set(observer);
     }
 
+    /** Returns no item identity for virtual displays. Recipe projection reads their fluid separately. */
+    static ItemRef catalogItemIdentity(ItemStack stack) {
+        return itemIdentity(stack, true);
+    }
+
     static ItemRef itemIdentity(ItemStack stack) {
+        return itemIdentity(stack, false);
+    }
+
+    static boolean isNeiFluidDisplay(ItemStack stack, String registry) {
+        return "NotEnoughItems:neiFluidDisplay".equals(registry)
+                || (stack != null && stack.getItem() instanceof ItemFluidDisplay);
+    }
+
+    private static ItemRef itemIdentity(ItemStack stack, boolean catalogOnly) {
         if (stack == null || stack.getItem() == null) throw new IllegalArgumentException("Empty item stack");
         String registry = GameData.getItemRegistry().getNameForObject(stack.getItem());
+        if (catalogOnly && isNeiFluidDisplay(stack, registry)) return null;
         if (registry == null || registry.isEmpty()) {
             throw new IllegalArgumentException("Unregistered item: " + stack.getItem().getClass().getName());
         }

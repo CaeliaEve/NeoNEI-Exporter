@@ -27,15 +27,13 @@ final class HiddenItemCollector {
     }
 
     void recordExact(StackSerializer.ItemRef ref, ItemStack stack) {
-        if (knownKeys.contains(ref.key()) || discovered.containsKey(ref.key()) || discovered.size() >= MAX_HIDDEN)
-            return;
+        if (!canDiscover(ref, stack) || discovered.containsKey(ref.key())) return;
         ItemStack copy = safeCopy(stack);
         if (copy != null) discovered.put(ref.key(), new Entry(ref, copy));
     }
 
     void recordReferenced(StackSerializer.ItemRef ref, ItemStack stack) {
-        if (ref.meta() == OreDictionary.WILDCARD_VALUE || knownKeys.contains(ref.key())
-                || discovered.size() >= MAX_HIDDEN) return;
+        if (ref.meta() == OreDictionary.WILDCARD_VALUE || !canDiscover(ref, stack)) return;
         String baseKey = EntityKey.itemKey(ref.registry(), ref.meta(), null);
         if (knownKeys.contains(baseKey) || discovered.containsKey(baseKey)) return;
         if (ref.meta() > 0 && knownKeys.contains(EntityKey.itemKey(ref.registry(), 0, null))
@@ -46,6 +44,11 @@ final class HiddenItemCollector {
         var baseRef = baseKey.equals(ref.key()) ? ref
                 : new StackSerializer.ItemRef(baseKey, ref.registry(), ref.meta(), JsonNull.INSTANCE);
         discovered.put(baseKey, new Entry(baseRef, copy));
+    }
+
+    private boolean canDiscover(StackSerializer.ItemRef ref, ItemStack stack) {
+        return stack != null && discovered.size() < MAX_HIDDEN && !knownKeys.contains(ref.key())
+                && !StackSerializer.isNeiFluidDisplay(stack, ref.registry());
     }
 
     List<Entry> entries() {

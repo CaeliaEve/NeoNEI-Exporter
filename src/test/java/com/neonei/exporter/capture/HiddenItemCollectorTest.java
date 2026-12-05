@@ -1,9 +1,12 @@
 package com.neonei.exporter.capture;
 
+import codechicken.nei.item.ItemFluidDisplay;
+import com.google.gson.JsonNull;
 import net.minecraft.init.Items;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
+import net.minecraftforge.fluids.FluidRegistry;
 import net.minecraftforge.oredict.OreDictionary;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -17,6 +20,39 @@ import static org.junit.jupiter.api.Assertions.*;
 class HiddenItemCollectorTest {
     @BeforeAll static void bootstrap() throws Exception {
         P1BRecipeAdapterTest.bootstrapVanillaRegistries();
+    }
+
+    @Test void fluidDisplaysStayOutOfVisibleAndHiddenItemsWhileFilledBucketsRemainItems() {
+        var bucket = new ItemStack(Items.water_bucket);
+        var bucketRef = StackSerializer.item(bucket);
+        assertEquals(bucketRef, StackSerializer.catalogItemIdentity(bucket));
+
+        var previous = ItemFluidDisplay.INSTANCE;
+        try {
+            new ItemFluidDisplay();
+            var display = ItemFluidDisplay.createStack(FluidRegistry.WATER, 750);
+            assertNull(StackSerializer.catalogItemIdentity(display));
+            var hidden = new HiddenItemCollector(Set.of());
+            // A non-proxy reference isolates detection by item type.
+            hidden.recordExact(bucketRef, display);
+            hidden.recordReferenced(bucketRef, display);
+            assertTrue(hidden.entries().isEmpty());
+
+            hidden.recordReferenced(bucketRef, bucket);
+            assertEquals(bucketRef, hidden.entries().get(0).emitRef());
+        } finally {
+            ItemFluidDisplay.INSTANCE = previous;
+        }
+    }
+
+    @Test void hiddenDiscoveryAlsoRejectsTheFluidDisplayRegistryName() {
+        var stack = new ItemStack(new Item());
+        var ref = new StackSerializer.ItemRef("NotEnoughItems:neiFluidDisplay@0", "NotEnoughItems:neiFluidDisplay",
+                0, JsonNull.INSTANCE);
+        var hidden = new HiddenItemCollector(Set.of());
+        hidden.recordExact(ref, stack);
+        hidden.recordReferenced(ref, stack);
+        assertTrue(hidden.entries().isEmpty());
     }
 
     @Test void exactCatalystsKeepTheirNbtKeysAlongsideOneBaseReference() {
