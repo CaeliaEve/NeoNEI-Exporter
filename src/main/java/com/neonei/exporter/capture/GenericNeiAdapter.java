@@ -10,6 +10,7 @@ import com.google.gson.JsonObject;
 import net.minecraft.item.ItemStack;
 import net.minecraftforge.fluids.FluidStack;
 import net.minecraftforge.oredict.OreDictionary;
+import org.apache.logging.log4j.LogManager;
 
 import java.util.List;
 import java.util.concurrent.Callable;
@@ -64,10 +65,7 @@ final class GenericNeiAdapter implements RecipeAdapter {
 
     static void project(ICraftingHandler handler, int index, RecipeRow row, List<PositionedStack> ingredients,
                         Predicate<ItemStack> include, boolean otherStacksAreOutputs) {
-        int inputs = 0;
-        if (ingredients != null) for (PositionedStack ingredient : ingredients) {
-            positionedInput(row, inputs++, ingredient, false, include);
-        }
+        int inputs = projectInputs(row, 0, ingredients, include);
         PositionedStack result = handler.getResultStack(index);
         List<PositionedStack> others = handler.getOtherStacks(index);
         List<PositionedStack> auxiliary;
@@ -86,6 +84,14 @@ final class GenericNeiAdapter implements RecipeAdapter {
         }
     }
 
+    static int projectInputs(RecipeRow row, int slot, List<?> ingredients, Predicate<ItemStack> include) {
+        if (ingredients != null) for (Object ingredient : ingredients) {
+            if (ingredient instanceof PositionedStack stack) positionedInput(row, slot, stack, false, include);
+            slot++;
+        }
+        return slot;
+    }
+
     private static void positionedInput(RecipeRow row, int slot, PositionedStack input, boolean auxiliary,
                                         Predicate<ItemStack> include) {
         if (input == null) return;
@@ -94,26 +100,31 @@ final class GenericNeiAdapter implements RecipeAdapter {
         ItemStack[] variants = input.items;
         if (variants == null || variants.length == 0) variants = new ItemStack[]{input.item};
         for (ItemStack stack : variants) {
-            if (stack == null || !include.test(stack)) continue;
+            if (stack == null) continue;
             stack = stack.copy();
+            if (!include.test(stack)) continue;
             FluidStack fluid = displayFluid(stack);
             int chance = auxiliary ? 0 : input.getChance();
             if (fluid != null) fluids.add(RecipeRow.choice(StackSerializer.fluid(fluid).key(), fluid.amount,
                     chance, "fluid"));
-            else items.add(itemChoice(stack, chance, false));
+            else items.add(safeItemChoice(stack, chance, false));
         }
         row.input(slot, "item", items);
         row.input(slot, "fluid", fluids);
     }
 
     static JsonObject itemChoice(ItemStack stack, int chance, boolean ignoreNbt) {
+        return safeItemChoice(stack.copy(), chance, ignoreNbt);
+    }
+
+    private static JsonObject safeItemChoice(ItemStack stack, int chance, boolean ignoreNbt) {
         var ref = StackSerializer.item(stack);
         String match = ref.meta() == OreDictionary.WILDCARD_VALUE ? "wildcard_meta"
                 : ignoreNbt ? "ignore_nbt" : "exact";
         return RecipeRow.choice(ref.key(), stack.stackSize, chance, match);
     }
 
-    private static void positionedOutput(RecipeRow row, int slot, PositionedStack output) {
+    static void positionedOutput(RecipeRow row, int slot, PositionedStack output) {
         if (output == null) return;
         ItemStack stack = output.item;
         if (stack == null && output.items != null) {
@@ -133,7 +144,23 @@ final class GenericNeiAdapter implements RecipeAdapter {
     private static FluidStack displayFluid(ItemStack stack) {
         // Native NEI tanks store the exact amount on their display stack.
         if (stack.getItem() instanceof ItemFluidDisplay display) return display.getFluid(stack);
-        return StackInfo.isFluidDisplayItem(stack) ? StackInfo.getFluid(stack) : null;
+        return StackInfoAccess.AVAILABLE && StackInfo.isFluidDisplayItem(stack) ? StackInfo.getFluid(stack) : null;
+    }
+
+    private static final class StackInfoAccess {
+        private static final boolean AVAILABLE = available();
+
+        private static boolean available() {
+            try {
+                // StackInfo probes optional GT classes during static initialization.
+                Class.forName(StackInfo.class.getName(), true, StackInfo.class.getClassLoader());
+                return true;
+            } catch (ClassNotFoundException | LinkageError failure) {
+                LogManager.getLogger("NeoNEI Exporter").warn("Could not initialize NEI's fluid adapters: {}",
+                        CaptureRows.describe(failure));
+                return false;
+            }
+        }
     }
 
     private static boolean hasAuxiliaryStacks() {

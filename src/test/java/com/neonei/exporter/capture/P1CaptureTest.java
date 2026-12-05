@@ -222,7 +222,8 @@ class P1CaptureTest {
 
     @Test void previewBudgetRejectsCoordinatesDeadlineAndOperationOverrun() {
         long later = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
-        for (int[] p : new int[][]{{-81, 64, 0}, {81, 64, 0}, {0, -1, 0}, {0, 145, 0}, {0, 64, -81}, {0, 64, 81}}) {
+        for (int[] p : new int[][]{{-161, 64, 0}, {161, 64, 0}, {0, -1, 0}, {0, 225, 0},
+                {0, 64, -161}, {0, 64, 161}}) {
             var budget = new StructureDomainCollector.PreviewBudget(later);
             assertBudget("radius", () -> budget.check(p[0], p[1], p[2]));
             assertBudget("radius", () -> budget.check(0, 64, 0));
@@ -230,7 +231,7 @@ class P1CaptureTest {
         var expired = new StructureDomainCollector.PreviewBudget(System.nanoTime() - 1);
         assertBudget("timeout", () -> expired.check(0, 64, 0));
         var budget = new StructureDomainCollector.PreviewBudget(later);
-        for (int i = 0; i < StructureDomainCollector.PreviewBudget.MAX_OPERATIONS; i++) budget.check(80, 144, -80);
+        for (int i = 0; i < StructureDomainCollector.PreviewBudget.MAX_OPERATIONS; i++) budget.check(160, 224, -160);
         assertBudget("operations", () -> budget.check(0, 64, 0));
         var blocks = new StructureDomainCollector.PreviewBudget(later);
         blocks.blocks(StructureDomainCollector.PreviewBudget.MAX_BLOCKS);

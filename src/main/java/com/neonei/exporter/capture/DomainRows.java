@@ -29,11 +29,16 @@ final class DomainRows {
     /** Keep the same locale key even if optional full-record metadata fails. */
     static void capture(CaptureRows rows, String domain, String id, int index, boolean localeOnly,
                         Callable<String> localize, CallableRecord build) throws Exception {
+        capture(rows, domain, id, index, localeOnly, new JsonArray(), localize, build);
+    }
+
+    static void capture(CaptureRows rows, String domain, String id, int index, boolean localeOnly, JsonArray tooltip,
+                        Callable<String> localize, CallableRecord build) throws Exception {
         String name = rows.attempt(domain, id, index, "localized_name", localize, id);
         JsonObject row = localeOnly ? null
                 : rows.attempt(domain, id, index, "domain_record", () -> build.withName(name), null);
-        if (row == null) locale(rows, domain, id, name, new JsonArray());
-        else emit(rows, row, new JsonArray());
+        if (row == null) locale(rows, domain, id, name, tooltip);
+        else emit(rows, row, tooltip);
     }
 
     @FunctionalInterface

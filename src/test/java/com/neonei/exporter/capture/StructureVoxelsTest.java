@@ -6,7 +6,9 @@ import com.google.gson.JsonParser;
 import com.gtnewhorizon.gtnhlib.client.renderer.cel.model.quad.ModelQuad;
 import com.neonei.exporter.capture.BlockModelCapturer.SpriteIndex;
 import com.neonei.exporter.capture.BlockModelCapturer.UvBounds;
+import com.neonei.exporter.capture.StructureDomainCollector.ChannelBounds;
 import com.neonei.exporter.capture.StructureDomainCollector.Position;
+import com.neonei.exporter.capture.StructureDomainCollector.PreviewBudget;
 import com.neonei.exporter.io.DumpWriter;
 import com.neonei.exporter.job.ExportMode;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
@@ -14,6 +16,7 @@ import net.minecraft.client.resources.IResource;
 import net.minecraft.client.resources.IResourceManager;
 import net.minecraft.client.resources.data.IMetadataSection;
 import net.minecraft.util.ResourceLocation;
+import net.minecraftforge.common.util.ForgeDirection;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -30,16 +33,22 @@ import java.nio.file.Path;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import static com.neonei.exporter.capture.BlockModelCapturer.encodeQuad;
 import static com.neonei.exporter.capture.BlockModelCapturer.firstFrame;
 import static com.neonei.exporter.capture.BlockModelCapturer.quadCoordinates;
 import static com.neonei.exporter.capture.BlockModelCapturer.rgba;
 import static com.neonei.exporter.capture.BlockModelCapturer.sliceAtlas;
+import static com.neonei.exporter.capture.StructureDomainCollector.addBuilderMetadata;
+import static com.neonei.exporter.capture.StructureDomainCollector.sampleTiers;
+import static com.neonei.exporter.capture.StructureDomainCollector.snapshot;
 import static com.neonei.exporter.capture.StructureDomainCollector.summarizeBlocks;
+import static com.neonei.exporter.capture.StructureDomainCollector.summarizeVariants;
 import static org.junit.jupiter.api.Assertions.*;
 
 class StructureVoxelsTest {
@@ -79,15 +88,20 @@ class StructureVoxelsTest {
         assertFalse(unresolved.get("voxelsTruncated").getAsBoolean());
     }
 
-    @Test void emitsVoxelsAtTheLimitAndExcludesUnresolvedBlocksFromTheCap() throws Exception {
+    @Test void emitsVoxelsAtTheLimitAndCountsUnresolvedBlocksTowardTheCap() throws Exception {
         var blocks = fullVoxelLayer();
-        blocks.put(new Position(64, 65, 64), null);
-
         var summary = summarizeBlocks(blocks, p -> null);
         assertFalse(summary.get("voxelsTruncated").getAsBoolean());
-        assertEquals(16385, summary.get("totalBlocks").getAsInt());
+        assertEquals(16384, summary.get("totalBlocks").getAsInt());
         assertEquals(new JsonParser().parse("[\"test:casing@0\"]"), summary.get("palette"));
         assertEquals(4 * 16384, summary.getAsJsonArray("voxels").size());
+
+        blocks.put(new Position(64, 65, 64), null);
+        var over = summarizeBlocks(blocks, p -> fail("Total blocks exceed the voxel cap"));
+        assertEquals(16385, over.get("totalBlocks").getAsInt());
+        assertEquals(summary.get("blockCounts"), over.get("blockCounts"));
+        assertTrue(over.get("voxelsTruncated").getAsBoolean());
+        assertFalse(over.has("voxels"));
     }
 
     @Test void omitsVoxelPayloadAboveTheLimitAndKeepsFullSummary() throws Exception {
@@ -131,6 +145,130 @@ class StructureVoxelsTest {
                 [{"item":"test:hatch@0","count":3},{"item":"test:hatch@1","count":1}]
                 """), summary.get("blockCounts"));
         assertEquals(summary, summarizeBlocks(blocks.reversed(), models));
+    }
+
+    @Test void samplesAtMostSixTiersIncludingTheEndpoints() {
+        assertArrayEquals(new int[]{1}, sampleTiers(0));
+        assertArrayEquals(new int[]{1}, sampleTiers(1));
+        assertArrayEquals(new int[]{1, 2}, sampleTiers(2));
+        assertArrayEquals(new int[]{1, 2, 3, 4, 5, 6}, sampleTiers(6));
+        assertArrayEquals(new int[]{1, 2, 3, 5, 6, 7}, sampleTiers(7));
+        assertArrayEquals(new int[]{1, 4, 6, 9, 11, 14}, sampleTiers(14));
+        assertArrayEquals(new int[]{1, 14, 26, 39, 51, 64}, sampleTiers(64));
+        assertArrayEquals(new int[]{1, 429496730, 858993459, 1288490189, 1717986918, Integer.MAX_VALUE},
+                sampleTiers(Integer.MAX_VALUE));
+    }
+
+    @Test void sharesPaletteAndModelsWhilePreservingTierOneIndicesAndLinkingNewMaterials() throws Exception {
+        var parser = new JsonParser();
+        var controller = new Position(0, 64, 0);
+        var west = new Position(-1, 64, 0);
+        var north = new Position(0, 64, -1);
+        var base = new LinkedHashMap<Position, String>();
+        base.put(controller, "test:controller@0");
+        base.put(west, "test:z_coil@0");
+        var upgraded = Map.of(controller, "test:controller@0", west, "test:z_coil@0", north, "test:a_glass@0");
+        var controllerModel = parser.parse("[{\"t\":\"controller\"}]").getAsJsonArray();
+        var coilModel = parser.parse("[{\"t\":\"coil\"}]").getAsJsonArray();
+        var glassModel = parser.parse("[{\"t\":\"glass\"}]").getAsJsonArray();
+        StructureDomainCollector.ModelAt models = p ->
+                p.equals(controller) ? controllerModel : p.equals(west) ? coilModel : glassModel;
+        var first = snapshot(base, models);
+        var higher = snapshot(upgraded, models);
+        var links = new LinkedHashSet<String>();
+        var summary = summarizeVariants(first,
+                Map.of(2, snapshot(base.reversed(), models), 6, higher, 9, snapshot(upgraded, models)), links);
+        var single = summarizeBlocks(base, models);
+
+        for (String field : List.of("dimensions", "totalBlocks", "controllerPos", "blockCounts", "voxels",
+                "previewOk", "voxelsTruncated")) {
+            assertEquals(single.get(field), summary.get(field), field);
+        }
+        assertEquals(parser.parse("[\"test:controller@0\",\"test:z_coil@0\",\"test:a_glass@0\"]"),
+                summary.get("palette"));
+        assertEquals(parser.parse("[[{\"t\":\"controller\"}],[{\"t\":\"coil\"}],[{\"t\":\"glass\"}]]"),
+                summary.get("models"));
+        assertEquals(parser.parse("""
+                [{"tier":1,"dimensions":[2,1,1],"totalBlocks":2,"controllerPos":[1,0,0],
+                  "blockCounts":[{"item":"test:controller@0","count":1},{"item":"test:z_coil@0","count":1}],
+                  "voxels":[0,0,0,1, 1,0,0,0]},
+                 {"tier":6,"dimensions":[2,1,2],"totalBlocks":3,"controllerPos":[1,0,1],
+                  "blockCounts":[{"item":"test:a_glass@0","count":1},{"item":"test:controller@0","count":1},
+                                 {"item":"test:z_coil@0","count":1}],
+                  "voxels":[1,0,0,2, 0,0,1,1, 1,0,1,0]}]
+                """), summary.get("variants"));
+        assertEquals(Set.of("test:controller@0", "test:z_coil@0", "test:a_glass@0"), links);
+    }
+
+    @Test void keepsModelChangesEvenWhenTheItemAndPositionStayTheSame() throws Exception {
+        var blocks = Map.of(new Position(0, 64, 0), "test:hatch@0");
+        var parser = new JsonParser();
+        var first = snapshot(blocks, p -> parser.parse("[{\"t\":\"north\"}]").getAsJsonArray());
+        var other = snapshot(blocks, p -> parser.parse("[{\"t\":\"south\"}]").getAsJsonArray());
+        var summary = summarizeVariants(first, Map.of(2, other), new LinkedHashSet<>());
+        assertEquals(parser.parse("[\"test:hatch@0\",\"test:hatch@0\"]"), summary.get("palette"));
+        assertEquals(parser.parse("[[{\"t\":\"north\"}],[{\"t\":\"south\"}]]"), summary.get("models"));
+        assertEquals(parser.parse("[0,0,0,1]"),
+                summary.getAsJsonArray("variants").get(1).getAsJsonObject().get("voxels"));
+    }
+
+    @Test void omitsVariantsWhenAllHigherTiersMatchOrExceedTheVoxelCap() throws Exception {
+        var blocks = Map.of(new Position(0, 64, 0), "test:controller@0");
+        var first = snapshot(blocks, p -> null);
+        var large = fullVoxelLayer();
+        large.put(new Position(120, 64, 0), "test:large_only@0");
+        var truncated = snapshot(large, p -> fail("Truncated tiers must not capture models"));
+        var links = new LinkedHashSet<String>();
+        var summary = summarizeVariants(first, Map.of(2, snapshot(blocks, p -> null), 3, truncated), links);
+
+        assertEquals(summarizeBlocks(blocks, p -> null), summary);
+        assertFalse(summary.has("variants"));
+        assertEquals(Set.of("test:controller@0"), links);
+
+        links.clear();
+        var largeSummary = summarizeVariants(truncated, Map.of(2, first), links);
+        assertTrue(largeSummary.get("previewOk").getAsBoolean());
+        assertTrue(largeSummary.get("voxelsTruncated").getAsBoolean());
+        assertEquals(16385, largeSummary.get("totalBlocks").getAsInt());
+        assertEquals(new JsonParser().parse("[185,1,128]"), largeSummary.get("dimensions"));
+        for (String field : List.of("voxels", "palette", "models", "variants")) assertFalse(largeSummary.has(field));
+        assertEquals(Set.of("test:casing@0", "test:large_only@0"), links);
+    }
+
+    @Test void previewBudgetAcceptsMegastructureOffsetsAndStillRejectsOutOfRangeAccess() {
+        long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+        var budget = new PreviewBudget(deadline);
+        budget.check(120, 64, 0);
+        budget.check(160, 224, -160);
+        assertEquals("Structure preview exceeded budget: radius",
+                assertThrows(IllegalStateException.class, () -> budget.check(161, 64, 0)).getMessage());
+        assertThrows(IllegalStateException.class, () -> budget.check(0, 64, 0), "The failed budget stays failed");
+
+        var blockBudget = new PreviewBudget(deadline);
+        blockBudget.blocks(131072);
+        assertTrue(assertThrows(IllegalStateException.class, () -> blockBudget.blocks(131073))
+                .getMessage().endsWith("blocks"));
+        var operationBudget = new PreviewBudget(deadline);
+        for (int i = 0; i < 1_500_000; i++) operationBudget.check(0, 64, 0);
+        assertTrue(assertThrows(IllegalStateException.class, () -> operationBudget.check(0, 64, 0))
+                .getMessage().endsWith("operations"));
+        assertTrue(assertThrows(IllegalStateException.class, () -> new PreviewBudget(System.nanoTime()).work())
+                .getMessage().endsWith("timeout"));
+    }
+
+    @Test void formatsBuilderMetadataEvenForFailedPreviews() {
+        var parser = new JsonParser();
+        var gt = StructureDomainCollector.failedPreview();
+        addBuilderMetadata(gt, ForgeDirection.SOUTH, 14,
+                Map.of("glass", new ChannelBounds(1, 5), "coil", new ChannelBounds(0, 13)));
+        assertEquals(parser.parse("""
+                {"dimensions":[0,0,0],"totalBlocks":0,"blockCounts":[],"previewOk":false,
+                 "controllerFacing":"SOUTH","maxTier":14,
+                 "channels":[{"name":"coil","min":0,"max":13},{"name":"glass","min":1,"max":5}]}
+                """), gt);
+        var structureLib = new JsonObject();
+        addBuilderMetadata(structureLib, ForgeDirection.NORTH, 0, Map.of());
+        assertEquals(parser.parse("{\"controllerFacing\":\"NORTH\",\"maxTier\":1,\"channels\":[]}"), structureLib);
     }
 
     @Test void encodesMinecraftCoordinatesAndClampsSpriteLocalUvs() {

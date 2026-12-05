@@ -17,7 +17,7 @@ abstract class NeiRecipeEnrichment implements RecipeAdapter {
 
     @Override public final String categoryId(ICraftingHandler handler) { return new GenericNeiAdapter().categoryId(handler); }
 
-    @Override public final void collect(ICraftingHandler handler, RecipeEmitContext emit) throws Exception {
+    @Override public void collect(ICraftingHandler handler, RecipeEmitContext emit) throws Exception {
         String machine = machine(handler.getClass().getName());
         var projection = emit.prepare(rows -> {
             var loaded = GenericNeiAdapter.load(handler, emit.category(), rows);
@@ -30,7 +30,7 @@ abstract class NeiRecipeEnrichment implements RecipeAdapter {
         var loaded = projection.loaded();
         emit.emit(loaded.count(), (index, row, rows) -> {
             var nei = loaded.handler();
-            project(machine, nei, index, row);
+            project(machine, nei, index, row, rows);
             rows.attempt("recipes", emit.category(), index, name() + "_enrichment", () -> {
                 Object cached = ((TemplateRecipeHandler) nei).arecipes.get(index);
                 Object source = projection.sources().isEmpty() ? null : projection.sources().get(index);
@@ -41,6 +41,10 @@ abstract class NeiRecipeEnrichment implements RecipeAdapter {
     }
 
     abstract String machine(String className);
+
+    void project(String machine, ICraftingHandler nei, int index, RecipeRow row, CaptureRows rows) throws Exception {
+        project(machine, nei, index, row);
+    }
 
     void project(String machine, ICraftingHandler nei, int index, RecipeRow row) throws Exception {
         GenericNeiAdapter.project(nei, index, row, nei.getIngredientStacks(index), stack -> true,
@@ -86,9 +90,20 @@ abstract class NeiRecipeEnrichment implements RecipeAdapter {
         }
     }
 
+    static Object call(Object value, String name, Class<?> parameter, Object argument)
+            throws ReflectiveOperationException {
+        var method = value.getClass().getMethod(name, parameter);
+        method.setAccessible(true);
+        return method.invoke(value, argument);
+    }
+
     static Object staticField(ICraftingHandler handler, String owner, String name)
             throws ReflectiveOperationException {
         Class<?> type = Class.forName(owner, false, handler.getClass().getClassLoader());
+        return staticField(type, name);
+    }
+
+    static Object staticField(Class<?> type, String name) throws ReflectiveOperationException {
         return type.getField(name).get(null);
     }
 

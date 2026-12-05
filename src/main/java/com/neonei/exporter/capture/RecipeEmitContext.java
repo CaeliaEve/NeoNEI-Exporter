@@ -1,7 +1,12 @@
 package com.neonei.exporter.capture;
 
+import codechicken.nei.recipe.ICraftingHandler;
+import net.minecraft.item.ItemStack;
+
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.function.Function;
 
 import static com.neonei.exporter.io.DumpWriter.Section.RECIPES;
 
@@ -45,6 +50,35 @@ final class RecipeEmitContext {
     void emit(int count, Enrichment step) throws Exception {
         session.batches("recipes: " + category, count, 128,
                 (index, rows) -> emit(index, rows, row -> step.project(index, row, rows)));
+    }
+
+    @FunctionalInterface
+    interface QueriedRecipe {
+        void project(ICraftingHandler loaded, int index, RecipeRow row, CaptureRows rows) throws Exception;
+    }
+
+    void emitItemQueries(ICraftingHandler handler, List<ItemStack> targets, QueriedRecipe step,
+                         Function<RecipeRow, ?> identity) throws Exception {
+        var seen = new HashSet<>();
+        session.batches("recipes: " + category, targets.size(), 8, (target, rows) -> {
+            var loaded = rows.attempt("recipes", category, target, "nei_item_query",
+                    () -> handler.getRecipeHandler("item", targets.get(target).copy()), null);
+            if (loaded == null) return;
+            int count = rows.attempt("recipes", category, target, "nei_recipe_count", loaded::numRecipes, 0);
+            for (int index = 0; index < count; index++) {
+                final int recipe = index;
+                session.ctx.checkCancelled();
+                rows.attempt("recipes", category, recipe, "recipe_capture", () -> {
+                    RecipeRow row = new RecipeRow(category, order, adapter);
+                    step.project(loaded, recipe, row, rows);
+                    if (identity == null || seen.add(identity.apply(row))) {
+                        rows.row(RECIPES, row.json());
+                        order++;
+                    }
+                    return null;
+                }, null);
+            }
+        });
     }
 
     @FunctionalInterface

@@ -43,13 +43,14 @@ class P1BRecipeAdapterTest {
             assertEquals(name, forestry.machine("forestry.factory.recipes.nei.NEIHandler" + name));
         for (String name : List.of("SagMill", "AlloySmelter", "SliceAndSplice", "SoulBinder", "Vat", "Enchanter"))
             assertEquals(name, enderIo.machine("crazypants.enderio.nei." + name + "RecipeHandler"));
-        for (String name : List.of("ManaPool", "PetalApothecary", "RunicAltar", "ElvenTrade", "Brewery", "PureDaisy"))
+        for (String name : List.of("ManaPool", "PetalApothecary", "RunicAltar", "ElvenTrade", "Brewery", "PureDaisy",
+                "FloatingFlowers"))
             assertEquals(name, botania.machine("vazkii.botania.client.integration.nei.recipe.RecipeHandler" + name));
         for (String name : List.of("CastingTable", "CastingBasin", "Melting", "Alloying"))
             assertEquals(name, tconstruct.machine("tconstruct.plugins.nei.RecipeHandler" + name));
         assertNull(forestry.machine("other.forestry.factory.recipes.nei.NEIHandlerStill"));
         assertNull(enderIo.machine("crazypants.enderio.nei.SagMillRecipeHandler$MillRecipe"));
-        assertNull(botania.machine("vazkii.botania.client.integration.nei.recipe.RecipeHandlerFloatingFlowers"));
+        assertNull(botania.machine("vazkii.botania.client.integration.nei.recipe.RecipeHandlerUnknown"));
         assertNull(tconstruct.machine("tconstruct.plugins.nei.RecipeHandlerDryingRack"));
     }
 

@@ -63,13 +63,15 @@ public final class GameExportRunner implements ExportRunner {
         if (Loader.isModLoaded("gregtech")) {
             new GtDomainCollector().collect(session, localeOnly);
             new GtOreVeinCollector().collect(session, localeOnly);
+            new GtSmallOreCollector().collect(session, localeOnly);
             new GtUndergroundFluidCollector().collect(session, localeOnly);
-            if (Loader.isModLoaded("structurelib")) new StructureDomainCollector().collect(session, localeOnly);
         }
+        if (Loader.isModLoaded("structurelib")) new StructureDomainCollector().collect(session, localeOnly);
         if (Loader.isModLoaded("Thaumcraft")) new ThaumcraftDomainCollector().collect(session, catalog, localeOnly);
         if (Loader.isModLoaded("Forestry")) new GeneticsDomainCollector().collect(session, catalog, localeOnly);
         if (Loader.isModLoaded("cropsnh")) new CropsNhDomainCollector().collect(session, localeOnly);
         if (Loader.isModLoaded("mobsinfo")) new MobsInfoDomainCollector().collect(session, localeOnly);
+        if (Loader.isModLoaded("TConstruct")) new TConstructMaterialCollector().collect(session, localeOnly);
     }
 
     public JsonObject status(ClientTaskQueue tasks, ExportJobManager jobs) {

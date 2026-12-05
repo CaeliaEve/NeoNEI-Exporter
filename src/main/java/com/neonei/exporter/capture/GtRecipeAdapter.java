@@ -10,6 +10,7 @@ import gregtech.api.recipe.RecipeMetadataKey;
 import gregtech.api.util.GTRecipe;
 import gregtech.api.util.GTUtility;
 import gregtech.nei.GTNEIDefaultHandler;
+import gregtech.nei.GTNEIImprintHandler;
 import net.minecraft.item.ItemStack;
 import net.minecraftforge.fluids.FluidStack;
 import net.minecraftforge.oredict.OreDictionary;
@@ -26,16 +27,24 @@ final class GtRecipeAdapter implements RecipeAdapter {
     static final GtRecipeAdapter INSTANCE = new GtRecipeAdapter();
 
     @Override public String name() { return "gt5u"; }
-    @Override public boolean supports(ICraftingHandler handler) { return handler instanceof GTNEIDefaultHandler; }
+    @Override public boolean supports(ICraftingHandler handler) {
+        return handler instanceof GTNEIDefaultHandler || handler instanceof GTNEIImprintHandler;
+    }
 
     @Override
     public String categoryId(ICraftingHandler handler) {
+        if (handler instanceof GTNEIImprintHandler) return new GenericNeiAdapter().categoryId(handler);
         String id = handler.getOverlayIdentifier();
         return id == null || id.isEmpty() ? ((GTNEIDefaultHandler) handler).getRecipeMap().unlocalizedName : id;
     }
 
     @Override
     public void collect(ICraftingHandler handler, RecipeEmitContext emit) throws Exception {
+        if (handler instanceof GTNEIImprintHandler) {
+            var loaded = emit.prepare(rows -> GenericNeiAdapter.load(handler, emit.category(), rows));
+            if (loaded != null) emit.emit(loaded.count(), (index, row) -> projectImprint(loaded.handler(), index, row));
+            return;
+        }
         NativeRecipes nativeRecipes = emit.prepare(rows -> {
             RecipeMap<?> map = ((GTNEIDefaultHandler) handler).getRecipeMap();
             RecipeCategory category = RecipeCategory.ALL_RECIPE_CATEGORIES.get(emit.category());
@@ -48,6 +57,11 @@ final class GtRecipeAdapter implements RecipeAdapter {
         });
         if (nativeRecipes != null) emit.emit(nativeRecipes.list(),
                 (recipe, row) -> project(recipe, nativeRecipes, row));
+    }
+
+    static void projectImprint(ICraftingHandler handler, int index, RecipeRow row) {
+        GenericNeiAdapter.project(handler, index, row);
+        row.properties.addProperty("type", "circuit_imprinting");
     }
 
     private record NativeRecipes(List<GTRecipe> list, int amperage, Field identifier) {}
@@ -101,8 +115,11 @@ final class GtRecipeAdapter implements RecipeAdapter {
         }
         if (recipe.mOutputs != null) for (int slot = 0; slot < recipe.mOutputs.length; slot++) {
             ItemStack stack = recipe.mOutputs[slot];
-            if (stack != null) row.output(slot, "item", StackSerializer.item(stack).key(), stack.stackSize,
-                    recipe.getOutputChance(slot), "result");
+            if (stack != null) {
+                ItemStack safe = stack.copy();
+                row.output(slot, "item", StackSerializer.item(safe).key(), safe.stackSize,
+                        recipe.getOutputChance(slot), "result");
+            }
         }
         if (recipe.mFluidOutputs != null) for (int slot = 0; slot < recipe.mFluidOutputs.length; slot++) {
             FluidStack stack = recipe.mFluidOutputs[slot];
@@ -123,6 +140,7 @@ final class GtRecipeAdapter implements RecipeAdapter {
     }
 
     private static JsonObject itemChoice(ItemStack stack, int chance, boolean sensitive, RecipeRow row) {
+        stack = stack.copy();
         var ref = StackSerializer.item(stack);
         if (GTUtility.isAnyIntegratedCircuit(stack)) {
             row.properties.addProperty("circuit", ref.meta() & 255);

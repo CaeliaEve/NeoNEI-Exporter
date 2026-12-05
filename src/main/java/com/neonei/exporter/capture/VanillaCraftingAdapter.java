@@ -5,6 +5,7 @@ import codechicken.nei.recipe.ICraftingHandler;
 import codechicken.nei.recipe.ShapedRecipeHandler;
 import codechicken.nei.recipe.ShapelessRecipeHandler;
 import com.google.gson.JsonArray;
+import cpw.mods.fml.common.Loader;
 import cpw.mods.fml.relauncher.ReflectionHelper;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.crafting.CraftingManager;
@@ -37,12 +38,14 @@ final class VanillaCraftingAdapter implements RecipeAdapter {
     public boolean supports(ICraftingHandler handler) {
         Class<?> type = handler.getClass();
         return type == ShapedRecipeHandler.class || type == ShapelessRecipeHandler.class
-                || type == FurnaceRecipeHandler.class || FUEL.supports(handler);
+                || type == FurnaceRecipeHandler.class || FUEL.supports(handler)
+                || (furnaceType(type.getName()) != null && Loader.isModLoaded("etfuturum"));
     }
 
     @Override
     public String categoryId(ICraftingHandler handler) {
         if (FUEL.supports(handler)) return FUEL.categoryId(handler);
+        if (furnaceType(handler.getClass().getName()) != null) return new GenericNeiAdapter().categoryId(handler);
         if (handler instanceof FurnaceRecipeHandler) return "smelting";
         return handler instanceof ShapelessRecipeHandler ? "crafting.shapeless" : "crafting.shaped";
     }
@@ -51,6 +54,13 @@ final class VanillaCraftingAdapter implements RecipeAdapter {
     public void collect(ICraftingHandler handler, RecipeEmitContext emit) throws Exception {
         if (FUEL.supports(handler)) {
             FUEL.collect(handler, emit);
+            return;
+        }
+        String furnace = furnaceType(handler.getClass().getName());
+        if (furnace != null) {
+            var loaded = emit.prepare(rows -> GenericNeiAdapter.load(handler, emit.category(), rows));
+            if (loaded != null)
+                emit.emit(loaded.count(), (index, row) -> projectFurnace(loaded.handler(), index, row, furnace));
             return;
         }
         if (handler instanceof FurnaceRecipeHandler) {
@@ -80,6 +90,20 @@ final class VanillaCraftingAdapter implements RecipeAdapter {
             row.grid(shaped, grid);
             result(row, recipe.getRecipeOutput());
         });
+    }
+
+    static String furnaceType(String className) {
+        return switch (className) {
+            case "ganymedes01.etfuturum.compat.nei.BlastFurnaceRecipeHandler" -> "blast_furnace";
+            case "ganymedes01.etfuturum.compat.nei.SmokerRecipeHandler" -> "smoker";
+            default -> null;
+        };
+    }
+
+    static void projectFurnace(ICraftingHandler handler, int index, RecipeRow row, String furnace) {
+        GenericNeiAdapter.project(handler, index, row);
+        row.duration(100);
+        row.properties.addProperty("furnaceType", furnace);
     }
 
     static void enrichFuel(Object cached, RecipeRow row) throws ReflectiveOperationException {
@@ -140,6 +164,7 @@ final class VanillaCraftingAdapter implements RecipeAdapter {
     }
 
     private static void result(RecipeRow row, ItemStack stack) {
+        stack = stack.copy();
         row.output(0, "item", StackSerializer.item(stack).key(), stack.stackSize, 10000, "result");
     }
 }

@@ -135,12 +135,16 @@ final class RecipeCollector {
         var tab = rows.attempt("categories", id, index, "category_icon", () -> {
             var info = GuiRecipeTab.getHandlerInfo(handler);
             ItemStack stack = info == null ? null : info.getItemStack();
-            return stack == null ? null : new ItemFluidCollector.IconTarget<>(StackSerializer.item(stack).iconKey(), stack);
+            if (stack == null) return null;
+            ItemStack copy = stack.copy();
+            return new ItemFluidCollector.IconTarget<>(StackSerializer.item(copy).iconKey(), copy);
         }, null);
         if (catalysts != null) for (PositionedStack catalyst : catalysts) {
             if (catalyst == null) continue;
-            var target = rows.attempt("categories", id, index, "catalyst_identity", () ->
-                    new ItemFluidCollector.IconTarget<>(StackSerializer.item(catalyst.item).iconKey(), catalyst.item), null);
+            var target = rows.attempt("categories", id, index, "catalyst_identity", () -> {
+                ItemStack copy = catalyst.item.copy();
+                return new ItemFluidCollector.IconTarget<>(StackSerializer.item(copy).iconKey(), copy);
+            }, null);
             if (target != null) return tab == null ? target
                     : new ItemFluidCollector.IconTarget<>(tab.iconKey(), tab.value(), target.value());
         }
@@ -188,6 +192,16 @@ final class RecipeCollector {
         if ((Loader.isModLoaded("witchery") || Loader.isModLoaded("WitcheryExtras"))
                 && WitcheryRecipeAdapter.INSTANCE.supports(handler))
             return WitcheryRecipeAdapter.INSTANCE;
+        if (Loader.isModLoaded("ExtraUtilities") && ExtraRecipeAdapter.EXTRA_UTILS.supports(handler))
+            return ExtraRecipeAdapter.EXTRA_UTILS;
+        if (Loader.isModLoaded("GalacticraftAmunRa") && ExtraRecipeAdapter.AMUN_RA.supports(handler))
+            return ExtraRecipeAdapter.AMUN_RA;
+        if (Loader.isModLoaded("enhancedlootbags") && LootBagRecipeAdapter.INSTANCE.supports(handler))
+            return LootBagRecipeAdapter.INSTANCE;
+        if (Loader.isModLoaded("gendustry") && GendustryRecipeAdapter.INSTANCE.supports(handler))
+            return GendustryRecipeAdapter.INSTANCE;
+        if (Loader.isModLoaded("vendingmachine") && VendingMachineRecipeAdapter.INSTANCE.supports(handler))
+            return VendingMachineRecipeAdapter.INSTANCE;
         return GENERIC;
     }
 
@@ -200,7 +214,7 @@ final class RecipeCollector {
         if (stacks != null) for (PositionedStack stack : stacks) {
             if (stack == null) continue;
             var ref = rows.attempt("categories", id, index, "catalyst_identity",
-                    () -> StackSerializer.item(stack.item), null);
+                    () -> StackSerializer.item(stack.item.copy()), null);
             if (ref != null) {
                 catalysts.add(new JsonPrimitive(ref.key()));
             }
