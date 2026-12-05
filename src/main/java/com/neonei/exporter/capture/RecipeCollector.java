@@ -15,9 +15,9 @@ import net.minecraft.util.StatCollector;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 import java.util.concurrent.Callable;
 
 import static com.neonei.exporter.capture.CaptureRows.object;
@@ -32,6 +32,13 @@ final class RecipeCollector {
         JsonObject inspect() {
             return object("id", id, "className", className, "matchedAdapter", adapter.name(), "name", name);
         }
+    }
+
+    private record CategoryStack(StackSerializer.ItemRef ref, ItemStack stack) {}
+
+    @FunctionalInterface
+    private interface CategoryStacks {
+        void accept(List<CategoryStack> catalysts, CategoryStack tab, int index, CaptureRows rows) throws Exception;
     }
 
     JsonArray inspect() throws Exception {
@@ -107,54 +114,94 @@ final class RecipeCollector {
         }
     }
 
-    void collectIconTargets(CaptureSession session, ItemFluidCollector.CapturedCatalog catalog) throws Exception {
-        Set<String> seen = new HashSet<>();
-        for (var target : catalog.items()) seen.add(target.iconKey());
+    private static void collectCategoryStacks(CaptureSession session, String stage, CategoryStacks collect)
+            throws Exception {
         List<ICraftingHandler> handlers = session.game(rows -> registered());
-        session.batches("category_icons", handlers.size(), 64, (index, rows) -> {
+        session.batches(stage, handlers.size(), 256, (index, rows) -> {
             ICraftingHandler handler = handlers.get(index);
-            String id = handler == null ? "NEI" : handler.getClass().getName();
-            var stacks = rows.attempt("categories", id, index, "catalysts",
-                    () -> RecipeCatalysts.getRecipeCatalysts(handler), null);
-            var target = categoryIcon(handler, stacks, id, index, rows);
-            if (target == null || seen.contains(target.iconKey())) return;
-            ItemStack copy = rows.attempt("icons", target.iconKey(), index, "copy_stack", target.value()::copy, null);
-            if (copy != null) {
-                copy.stackSize = 1;
-                ItemStack fallback = target.fallback() == null ? null : rows.attempt(
-                        "icons", target.iconKey(), index, "copy_catalyst", target.fallback()::copy, null);
-                if (fallback != null) fallback.stackSize = 1;
-                catalog.items().add(new ItemFluidCollector.IconTarget<>(target.iconKey(), copy, fallback));
-                seen.add(target.iconKey());
-            }
+            if (handler == null) return;
+            String id = handler.getClass().getName();
+            collect.accept(catalysts(handler, id, index, rows), tab(handler, id, index, rows), index, rows);
         });
     }
 
-    private static ItemFluidCollector.IconTarget<ItemStack> categoryIcon(ICraftingHandler handler,
-            List<PositionedStack> catalysts, String id, int index, CaptureRows rows) throws Exception {
-        var tab = rows.attempt("categories", id, index, "category_icon", () -> {
+    void collectHiddenCatalysts(CaptureSession session, HiddenItemCollector hidden) throws Exception {
+        collectCategoryStacks(session, "hidden_catalysts", (catalysts, tab, index, rows) -> {
+            for (var catalyst : catalysts) hidden.recordExact(catalyst.ref(), catalyst.stack());
+            if (tab != null) hidden.recordExact(tab.ref(), tab.stack());
+        });
+    }
+
+    void collectIconTargets(CaptureSession session, ItemFluidCollector.CapturedCatalog catalog) throws Exception {
+        Map<String, Integer> positions = new HashMap<>();
+        for (int i = 0; i < catalog.items().size(); i++) positions.putIfAbsent(catalog.items().get(i).iconKey(), i);
+        collectCategoryStacks(session, "category_icons", (catalysts, tab, index, rows) -> {
+            for (var catalyst : catalysts) queueIcon(catalog, positions, catalyst, null, index, rows);
+            if (tab != null) queueIcon(catalog, positions, tab,
+                    catalysts.isEmpty() ? null : catalysts.get(0), index, rows);
+        });
+    }
+
+    private static void queueIcon(ItemFluidCollector.CapturedCatalog catalog, Map<String, Integer> positions,
+                                  CategoryStack primary, CategoryStack catalyst, int index, CaptureRows rows)
+            throws Exception {
+        String key = primary.ref().iconKey();
+        Integer position = positions.get(key);
+        boolean needsFallback = catalyst != null && !key.equals(catalyst.ref().iconKey());
+        if (position != null) {
+            var target = catalog.items().get(position);
+            // A hidden tab may already have been queued when the catalog rows were emitted.
+            if (needsFallback && target.fallback() == null && !catalog.indexedKeys().contains(primary.ref().key())) {
+                ItemStack fallback = iconCopy(catalyst.stack(), key, index, "copy_catalyst", rows);
+                if (fallback != null) catalog.items().set(position, new ItemFluidCollector.IconTarget<>(
+                        key, target.value(), fallback, target.catalogKey()));
+            }
+            return;
+        }
+        ItemStack copy = iconCopy(primary.stack(), key, index, "copy_stack", rows);
+        if (copy == null) return;
+        ItemStack fallback = needsFallback ? iconCopy(catalyst.stack(), key, index, "copy_catalyst", rows) : null;
+        positions.put(key, catalog.items().size());
+        catalog.items().add(new ItemFluidCollector.IconTarget<>(key, copy, fallback, primary.ref().key()));
+    }
+
+    private static ItemStack iconCopy(ItemStack stack, String key, int index, String code, CaptureRows rows)
+            throws Exception {
+        return rows.attempt("icons", key, index, code, () -> {
+            ItemStack copy = stack.copy();
+            copy.stackSize = 1;
+            return copy;
+        }, null);
+    }
+
+    private static CategoryStack tab(ICraftingHandler handler, String id, int index, CaptureRows rows) throws Exception {
+        return rows.attempt("categories", id, index, "category_icon", () -> {
             var info = GuiRecipeTab.getHandlerInfo(handler);
             ItemStack stack = info == null ? null : info.getItemStack();
-            if (stack == null) return null;
-            ItemStack copy = stack.copy();
-            return new ItemFluidCollector.IconTarget<>(StackSerializer.item(copy).iconKey(), copy);
+            return stack == null ? null : new CategoryStack(StackSerializer.itemIdentity(stack), stack);
         }, null);
-        if (catalysts != null) for (PositionedStack catalyst : catalysts) {
-            if (catalyst == null) continue;
-            var target = rows.attempt("categories", id, index, "catalyst_identity", () -> {
-                ItemStack copy = catalyst.item.copy();
-                return new ItemFluidCollector.IconTarget<>(StackSerializer.item(copy).iconKey(), copy);
-            }, null);
-            if (target != null) return tab == null ? target
-                    : new ItemFluidCollector.IconTarget<>(tab.iconKey(), tab.value(), target.value());
+    }
+
+    private static List<CategoryStack> catalysts(ICraftingHandler handler, String id, int index, CaptureRows rows)
+            throws Exception {
+        List<PositionedStack> stacks = rows.attempt("categories", id, index, "catalysts",
+                () -> RecipeCatalysts.getRecipeCatalysts(handler), null);
+        if (stacks == null || stacks.isEmpty()) return List.of();
+        List<CategoryStack> result = new ArrayList<>(stacks.size());
+        for (PositionedStack catalyst : stacks) {
+            if (catalyst == null || catalyst.item == null) continue;
+            var ref = rows.attempt("categories", id, index, "catalyst_identity",
+                    () -> StackSerializer.itemIdentity(catalyst.item), null);
+            if (ref != null) result.add(new CategoryStack(ref, catalyst.item));
         }
-        return tab;
+        return result;
     }
 
     private static Handler describe(ICraftingHandler handler, int index, CaptureRows.FailureSink diagnose)
             throws Exception {
         RecipeAdapter adapter = VANILLA.supports(handler) ? VANILLA : optionalAdapter(handler);
-        if (Loader.isModLoaded("Thaumcraft") && TcRecipeAdapter.INSTANCE.supports(handler)) {
+        if (Loader.isModLoaded("Thaumcraft") && TcRecipeAdapter.INSTANCE.supports(handler)
+                && TcRecipeAdapter.available(handler.getClass().getName())) {
             adapter = TcRecipeAdapter.INSTANCE;
         }
         if (Loader.isModLoaded("gregtech")) {
@@ -189,6 +236,11 @@ final class RecipeCollector {
             return BuildCraftRecipeAdapter.INSTANCE;
         if (Loader.isModLoaded("appliedenergistics2") && Ae2RecipeAdapter.INSTANCE.supports(handler))
             return Ae2RecipeAdapter.INSTANCE;
+        if ((Loader.isModLoaded("BinnieCore") || Loader.isModLoaded("Genetics") || Loader.isModLoaded("ExtraTrees"))
+                && BinnieRecipeAdapter.INSTANCE.supports(handler))
+            return BinnieRecipeAdapter.INSTANCE;
+        if (Loader.isModLoaded("IC2") && Ic2RecipeAdapter.INSTANCE.supports(handler))
+            return Ic2RecipeAdapter.INSTANCE;
         if ((Loader.isModLoaded("witchery") || Loader.isModLoaded("WitcheryExtras"))
                 && WitcheryRecipeAdapter.INSTANCE.supports(handler))
             return WitcheryRecipeAdapter.INSTANCE;
@@ -209,18 +261,11 @@ final class RecipeCollector {
         String id = handler.id();
         int index = handler.index();
         JsonArray catalysts = new JsonArray();
-        List<PositionedStack> stacks = rows.attempt("categories", id, index, "catalysts",
-                () -> RecipeCatalysts.getRecipeCatalysts(handler.instance()), null);
-        if (stacks != null) for (PositionedStack stack : stacks) {
-            if (stack == null) continue;
-            var ref = rows.attempt("categories", id, index, "catalyst_identity",
-                    () -> StackSerializer.item(stack.item.copy()), null);
-            if (ref != null) {
-                catalysts.add(new JsonPrimitive(ref.key()));
-            }
-        }
-        var icon = categoryIcon(handler.instance(), stacks, id, index, rows);
+        var stacks = catalysts(handler.instance(), id, index, rows);
+        for (var catalyst : stacks) catalysts.add(new JsonPrimitive(catalyst.ref().key()));
+        var icon = tab(handler.instance(), id, index, rows);
+        if (icon == null && !stacks.isEmpty()) icon = stacks.get(0);
         return object("id", id, "order", index, "handler", handler.className(), "adapter", handler.adapter().name(),
-                "iconKey", icon == null ? "" : icon.iconKey(), "catalysts", catalysts);
+                "iconKey", icon == null ? "" : icon.ref().iconKey(), "catalysts", catalysts);
     }
 }

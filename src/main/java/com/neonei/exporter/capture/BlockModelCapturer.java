@@ -65,7 +65,12 @@ final class BlockModelCapturer implements AutoCloseable {
     private boolean closed;
     private Field worldRenderPass;
 
-    private record Texture(String key, byte[] png) {}
+    private record ExtraFrame(String key, byte[] png) {}
+
+    private record Texture(String key, byte[] png, List<ExtraFrame> extraFrames,
+                           List<String> animSequence, int[] animTimesMs) {
+        Texture(String key, byte[] png) { this(key, png, List.of(), List.of(), null); }
+    }
 
     @FunctionalInterface
     interface AtlasFrame {
@@ -117,7 +122,11 @@ final class BlockModelCapturer implements AutoCloseable {
         }
         if (model.size() == 0) return null;
         for (Texture texture : usedTextures.values()) {
-            if (queuedTextureKeys.add(texture.key())) rows.blockTexture(texture.key(), texture.png());
+            if (!queuedTextureKeys.add(texture.key())) continue;
+            rows.blockTexture(texture.key(), texture.png());
+            for (ExtraFrame frame : texture.extraFrames()) rows.blockTexture(frame.key(), frame.png());
+            if (!texture.animSequence().isEmpty())
+                rows.animation(texture.key(), texture.animSequence(), texture.animTimesMs());
         }
         return model;
     }
@@ -168,20 +177,47 @@ final class BlockModelCapturer implements AutoCloseable {
 
     private Texture texture(TextureAtlasSprite sprite, IResourceManager resources) {
         if (!textures.containsKey(sprite)) {
-            Texture texture = null;
-            try {
-                BufferedImage image = firstFrame(sprite, resources, sprite == atlas.missing, this::readAtlasFrame);
-                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-                if (ImageIO.write(image, "png", bytes)) {
-                    byte[] png = bytes.toByteArray();
-                    texture = new Texture(EntityKey.blockTextureKey(png), png);
+            var animation = SpriteAnimationExtractor.extract(sprite, 0xFFFFFF, 0);
+            Texture texture = animation == null ? null : animatedTexture(animation);
+            if (texture == null) {
+                try {
+                    BufferedImage image = firstFrame(sprite, resources, sprite == atlas.missing, this::readAtlasFrame);
+                    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                    if (ImageIO.write(image, "png", bytes)) {
+                        byte[] png = bytes.toByteArray();
+                        texture = new Texture(EntityKey.blockTextureKey(png), png);
+                    }
+                } catch (IOException unavailable) {
+                    // Cache unavailable sprites too; many blocks can use the same texture.
                 }
-            } catch (IOException unavailable) {
-                // Cache unavailable sprites too; many blocks can use the same texture.
             }
             textures.put(sprite, texture);
         }
         return textures.get(sprite);
+    }
+
+    private static Texture animatedTexture(SpriteAnimationExtractor.ExtractedAnimation animation) {
+        String key = animatedTextureKey(animation);
+        var pngs = animation.uniqueFramesPng();
+        List<ExtraFrame> extra = new ArrayList<>(pngs.size() - 1);
+        for (int i = 1; i < pngs.size(); i++) extra.add(new ExtraFrame(animation.frameKey(key, i), pngs.get(i)));
+        return new Texture(key, pngs.get(0), extra, animation.sequenceKeys(key), animation.frameTimesMs());
+    }
+
+    static String animatedTextureKey(SpriteAnimationExtractor.ExtractedAnimation animation) {
+        var digest = SpriteAnimationExtractor.sha256();
+        var number = ByteBuffer.allocate(Integer.BYTES);
+        digest.update(number.putInt(0, animation.uniqueFramesPng().size()).array());
+        for (byte[] frame : animation.uniqueFramesPng()) {
+            digest.update(number.putInt(0, frame.length).array());
+            digest.update(frame);
+        }
+        digest.update(number.putInt(0, animation.sequenceToUniqueIndex().length).array());
+        for (int i = 0; i < animation.sequenceToUniqueIndex().length; i++) {
+            digest.update(number.putInt(0, animation.sequenceToUniqueIndex()[i]).array());
+            digest.update(number.putInt(0, animation.frameTimesMs()[i]).array());
+        }
+        return EntityKey.blockTextureKey(digest.digest());
     }
 
     static BufferedImage firstFrame(TextureAtlasSprite sprite, IResourceManager resources, boolean missing,

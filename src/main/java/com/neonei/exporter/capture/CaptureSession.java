@@ -2,9 +2,11 @@ package com.neonei.exporter.capture;
 
 import com.neonei.exporter.io.DumpWriter;
 import com.neonei.exporter.job.ExportContext;
+import net.minecraft.item.ItemStack;
 
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 
 final class CaptureSession {
     @FunctionalInterface
@@ -22,6 +24,7 @@ final class CaptureSession {
     final ExportContext ctx;
     final DumpWriter writer;
     private final GameEnvironment.State state;
+    private BiConsumer<StackSerializer.ItemRef, ItemStack> itemObserver;
 
     CaptureSession(ExportContext ctx, DumpWriter writer, GameEnvironment.State state) {
         this.ctx = ctx;
@@ -31,14 +34,23 @@ final class CaptureSession {
 
     <T> T game(Step<T> step) throws Exception {
         CaptureRows rows = newRows();
+        var observer = itemObserver;
         T result = ctx.onGameThread(() -> {
             verify();
-            T value = step.run(rows);
+            T value;
+            if (observer == null) value = step.run(rows);
+            else try (var ignored = StackSerializer.observe(observer)) {
+                value = step.run(rows);
+            }
             verify();
             return value;
         });
         rows.flush(writer);
         return result;
+    }
+
+    void setItemObserver(BiConsumer<StackSerializer.ItemRef, ItemStack> observer) {
+        itemObserver = observer;
     }
 
     <T> T render(Callable<T> step) throws Exception {

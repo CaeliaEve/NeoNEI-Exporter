@@ -14,9 +14,11 @@ import net.minecraftforge.oredict.OreDictionary;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static com.neonei.exporter.capture.CaptureRows.object;
 import static com.neonei.exporter.io.DumpWriter.Section.*;
@@ -27,8 +29,8 @@ final class ItemFluidCollector {
         IconTarget(String iconKey, T value) { this(iconKey, value, null); }
     }
 
-    record CapturedCatalog(List<IconTarget<ItemStack>> items, List<IconTarget<Fluid>> fluids) {
-        CapturedCatalog() { this(new ArrayList<>(), new ArrayList<>()); }
+    record CapturedCatalog(List<IconTarget<ItemStack>> items, List<IconTarget<Fluid>> fluids, Set<String> indexedKeys) {
+        CapturedCatalog() { this(new ArrayList<>(), new ArrayList<>(), new HashSet<>()); }
     }
 
     CapturedCatalog collect(CaptureSession session) throws Exception {
@@ -45,6 +47,7 @@ final class ItemFluidCollector {
             ItemStack stack = items.get(index);
             var ref = rows.attempt("items", "NEI", index, "item_identity", () -> StackSerializer.item(stack), null);
             if (ref == null) return;
+            catalog.indexedKeys().add(ref.key());
             // Mod property/name/tooltip callbacks may attach NBT to their argument.
             ItemStack safe = locale ? rows.attempt("items", ref.key(), index, "copy_stack", stack::copy, null) : null;
             if (data) {

@@ -15,6 +15,8 @@ import net.minecraft.item.ItemBlock;
 import net.minecraft.item.ItemStack;
 import net.minecraft.util.IIcon;
 import net.minecraft.util.ResourceLocation;
+import net.minecraftforge.client.IItemRenderer;
+import net.minecraftforge.client.MinecraftForgeClient;
 import net.minecraftforge.fluids.Fluid;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.Display;
@@ -26,11 +28,12 @@ import org.lwjgl.opengl.GLContext;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 
@@ -38,47 +41,62 @@ final class IconCollector {
     private static final int SIZE = 64;
     private static final int BATCH_SIZE = 16;
 
-    private record Icon(String key, BufferedImage image) {}
-    private record Batch(int next, List<Icon> images) {}
+    private record CapturedIcon(String key, BufferedImage frame0, SpriteAnimationExtractor.ExtractedAnimation animation) {}
+    private record Batch(int next, List<CapturedIcon> images) {}
 
     void collect(CaptureSession session, ItemFluidCollector.CapturedCatalog catalog) throws Exception {
         int itemCount = catalog.items().size();
         int count = itemCount + catalog.fluids().size();
         Renderer renderer = new Renderer();
+        Set<String> written = new HashSet<>();
         try {
             session.progress("icons", 0, count);
             for (int start = 0; start < count;) {
                 int from = start;
                 CaptureRows rows = session.newRows();
                 Batch batch = session.render(() -> {
-                    List<Icon> images = new ArrayList<>();
+                    List<CapturedIcon> images = new ArrayList<>();
                     long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(6);
                     int index = from;
                     do {
                         session.ctx.checkCancelled();
+                        int targetIndex = index;
+                        CapturedIcon icon;
                         if (index < itemCount) {
                             var target = catalog.items().get(index);
-                            int targetIndex = index;
-                            capture(target.iconKey(), index, rows, images, () -> {
-                                if (target.fallback() == null) return renderer.item(target.value());
-                                // Some tab stacks have no usable sprite. Keep the category's
-                                // key while rendering its catalyst, and disclose the fallback.
-                                BufferedImage primary = rows.attempt("icons", target.iconKey(), targetIndex,
-                                        "category_icon_fallback", () -> renderer.item(target.value()), null);
-                                return primary != null ? primary : renderer.item(target.fallback());
-                            });
+                            icon = rows.attempt("icons", target.iconKey(), index, "render_icon",
+                                    () -> itemIcon(target, targetIndex, rows, renderer), null);
                         } else {
                             var target = catalog.fluids().get(index - itemCount);
-                            capture(target.iconKey(), index, rows, images, () -> renderer.fluid(target.value()));
+                            icon = rows.attempt("icons", target.iconKey(), index, "render_icon",
+                                    () -> fluidIcon(target, renderer), null);
                         }
+                        if (icon != null) images.add(icon);
                         index++;
                     } while (index < count && index - from < BATCH_SIZE && System.nanoTime() < deadline);
                     return new Batch(index, images);
                 });
-                for (Icon icon : batch.images()) {
+                for (CapturedIcon icon : batch.images()) {
                     session.ctx.checkCancelled();
-                    byte[] png = rows.attempt("icons", icon.key(), -1, "encode_png", () -> png(icon.image()), null);
-                    if (png != null) session.writer.writeIcon(icon.key(), png);
+                    if (written.contains(icon.key())) continue;
+                    var animation = icon.animation();
+                    if (animation != null) {
+                        var frames = animation.uniqueFramesPng();
+                        for (int i = 0; i < frames.size(); i++) {
+                            session.ctx.checkCancelled();
+                            session.writer.writeIcon(animation.frameKey(icon.key(), i), frames.get(i));
+                        }
+                        session.writer.writeAnimation(icon.key(), animation.sequenceKeys(icon.key()),
+                                animation.frameTimesMs());
+                        written.add(icon.key());
+                    } else {
+                        byte[] png = rows.attempt("icons", icon.key(), -1, "encode_png",
+                                () -> SpriteAnimationExtractor.png(icon.frame0()), null);
+                        if (png != null) {
+                            session.writer.writeIcon(icon.key(), png);
+                            written.add(icon.key());
+                        }
+                    }
                 }
                 rows.flush(session.writer);
                 start = batch.next();
@@ -89,16 +107,42 @@ final class IconCollector {
         }
     }
 
-    private static void capture(String key, int index, CaptureRows rows, List<Icon> images,
-                                Callable<BufferedImage> render) throws Exception {
-        BufferedImage image = rows.attempt("icons", key, index, "render_icon", render, null);
-        if (image != null) images.add(new Icon(key, image));
+    private static CapturedIcon itemIcon(ItemFluidCollector.IconTarget<ItemStack> target, int index,
+                                         CaptureRows rows, Renderer renderer) throws Exception {
+        String key = target.iconKey();
+        ItemStack stack = target.value();
+        if (target.fallback() == null) {
+            var animation = CaptureRows.isolate(() -> flatAnimation(stack), failure -> {}, null);
+            if (animation != null) return new CapturedIcon(key, null, animation);
+            return new CapturedIcon(key, renderer.item(stack), null);
+        }
+        // Some tab stacks have no usable sprite. Keep the tab's key if its catalyst renders instead.
+        BufferedImage primary = rows.attempt("icons", key, index, "category_icon_fallback",
+                () -> renderer.item(stack), null);
+        return new CapturedIcon(key, primary != null ? primary : renderer.item(target.fallback()), null);
     }
 
-    private static byte[] png(BufferedImage image) throws IOException {
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        if (!ImageIO.write(image, "png", bytes)) throw new IOException("No PNG encoder is available");
-        return bytes.toByteArray();
+    private static SpriteAnimationExtractor.ExtractedAnimation flatAnimation(ItemStack stack) {
+        var item = stack.getItem();
+        if (item instanceof ItemBlock || item.requiresMultipleRenderPasses() || customRenderer(stack)
+                || !(stack.getIconIndex() instanceof TextureAtlasSprite sprite)
+                || !sprite.hasAnimationMetadata() || sprite.getFrameCount() <= 1) return null;
+        return SpriteAnimationExtractor.extract(sprite, item.getColorFromItemStack(stack, 0), SIZE);
+    }
+
+    private static CapturedIcon fluidIcon(ItemFluidCollector.IconTarget<Fluid> target, Renderer renderer)
+            throws Exception {
+        Fluid fluid = target.value();
+        IIcon still = fluid.getStillIcon();
+        IIcon icon = still != null ? still : fluid.getFlowingIcon();
+        int color = fluid.getColor();
+        var animation = icon instanceof TextureAtlasSprite sprite
+                ? SpriteAnimationExtractor.extract(sprite, color, SIZE) : null;
+        return new CapturedIcon(target.iconKey(), animation == null ? renderer.fluid(icon, color) : null, animation);
+    }
+
+    private static boolean customRenderer(ItemStack stack) {
+        return MinecraftForgeClient.getItemRenderer(stack, IItemRenderer.ItemRenderType.INVENTORY) != null;
     }
 
     /** Owned exclusively by the render thread, including destruction after cancellation. */
@@ -113,10 +157,7 @@ final class IconCollector {
                     stack.getItemSpriteNumber() == 0, stack.getItem().getColorFromItemStack(stack, 0)));
         }
 
-        BufferedImage fluid(Fluid fluid) throws Exception {
-            IIcon still = fluid.getStillIcon();
-            IIcon icon = still != null ? still : fluid.getFlowingIcon();
-            int color = fluid.getColor();
+        BufferedImage fluid(IIcon icon, int color) throws Exception {
             Minecraft mc = Minecraft.getMinecraft();
             return withFallback(() -> drawSprite(mc, icon, color), () -> spriteFile(mc, icon, true, color));
         }
@@ -132,15 +173,18 @@ final class IconCollector {
             }, null);
         }
 
-        private BufferedImage drawItem(Minecraft mc, ItemStack stack) throws IOException {
+        private BufferedImage drawItem(Minecraft mc, ItemStack stack) throws Exception {
             RenderItem renderer = RenderItem.getInstance();
+            boolean cleanBase = CaptureRows.isolate(() -> stack.hasEffect(0) && !customRenderer(stack),
+                    failure -> {}, false);
             return offscreen(renderer, () -> {
                 renderer.zLevel = 0;
                 renderer.renderWithColor = true;
                 RenderHelper.enableGUIStandardItemLighting();
                 GL11.glEnable(GL12.GL_RESCALE_NORMAL);
                 GL11.glEnable(GL11.GL_DEPTH_TEST);
-                renderer.renderItemAndEffectIntoGUI(mc.fontRenderer, mc.getTextureManager(), stack, 0, 0);
+                if (cleanBase) renderer.renderItemIntoGUI(mc.fontRenderer, mc.getTextureManager(), stack, 0, 0, false);
+                else renderer.renderItemAndEffectIntoGUI(mc.fontRenderer, mc.getTextureManager(), stack, 0, 0);
             });
         }
 
@@ -267,15 +311,7 @@ final class IconCollector {
     }
 
     private static BufferedImage scale(int[] source, int width, int height, int tint) {
-        int[] pixels = new int[SIZE * SIZE];
-        for (int y = 0; y < SIZE; y++) for (int x = 0; x < SIZE; x++) {
-            int pixel = source[(y * height / SIZE) * width + x * width / SIZE];
-            int red = ((pixel >>> 16) & 255) * ((tint >>> 16) & 255) / 255;
-            int green = ((pixel >>> 8) & 255) * ((tint >>> 8) & 255) / 255;
-            int blue = (pixel & 255) * (tint & 255) / 255;
-            pixels[y * SIZE + x] = (pixel & 0xFF000000) | red << 16 | green << 8 | blue;
-        }
-        return image(pixels);
+        return SpriteAnimationExtractor.image(source, width, height, tint, SIZE);
     }
 
     private static BufferedImage image(int[] pixels) {

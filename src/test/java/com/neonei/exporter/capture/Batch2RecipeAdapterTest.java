@@ -186,7 +186,7 @@ class Batch2RecipeAdapterTest {
                 "net.p455w0rd.wirelesscraftingterminal.integration.modules.NEIHelpers.NEIAEShapedRecipeHandler"));
         assertEquals("shapeless", adapter.machine(prefix + "AEShapelessRecipeHandler"));
         assertEquals("inscriber", adapter.machine(prefix + "InscriberRecipeHandler"));
-        assertNull(adapter.machine(prefix + "FacadeRecipeHandler"));
+        assertNull(adapter.machine(prefix + "UnknownRecipeHandler"));
         var crafting = List.of(positioned(Items.coal, 61, 42), positioned(Items.diamond, 25, 6));
         for (String machine : List.of("shaped", "shapeless")) {
             RecipeRow row = project("ae2", crafting);

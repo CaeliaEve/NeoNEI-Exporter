@@ -16,10 +16,13 @@ import net.minecraftforge.fluids.FluidStack;
 import net.minecraftforge.oredict.OreDictionary;
 
 import java.util.List;
+import java.util.function.BiConsumer;
 
 import static com.neonei.exporter.capture.CaptureRows.object;
 
 final class StackSerializer {
+    private static final ThreadLocal<BiConsumer<ItemRef, ItemStack>> OBSERVER = new ThreadLocal<>();
+
     record ItemRef(String key, String registry, int meta, JsonElement nbt) {
         String iconKey() { return EntityKey.itemIconKey(key); }
     }
@@ -29,6 +32,31 @@ final class StackSerializer {
     }
 
     static ItemRef item(ItemStack stack) {
+        ItemRef ref = itemIdentity(stack);
+        var observer = OBSERVER.get();
+        if (observer != null) {
+            try {
+                observer.accept(ref, stack);
+            } catch (Throwable ignored) {
+                // Discovery is best effort and must not affect serialization.
+            }
+        }
+        return ref;
+    }
+
+    /** Observer stacks are borrowed and must be copied before calling mod code or retaining them. */
+    static AutoCloseable observe(BiConsumer<ItemRef, ItemStack> observer) {
+        var previous = OBSERVER.get();
+        setObserver(observer);
+        return () -> setObserver(previous);
+    }
+
+    private static void setObserver(BiConsumer<ItemRef, ItemStack> observer) {
+        if (observer == null) OBSERVER.remove();
+        else OBSERVER.set(observer);
+    }
+
+    static ItemRef itemIdentity(ItemStack stack) {
         if (stack == null || stack.getItem() == null) throw new IllegalArgumentException("Empty item stack");
         String registry = GameData.getItemRegistry().getNameForObject(stack.getItem());
         if (registry == null || registry.isEmpty()) {
@@ -49,17 +77,30 @@ final class StackSerializer {
 
     static JsonObject itemRow(ItemRef ref, ItemStack stack, int order, String groupKey, CaptureRows rows)
             throws Exception {
+        return itemRow(ref, stack, order, groupKey, false, rows);
+    }
+
+    static JsonObject hiddenItemRow(ItemRef ref, ItemStack stack, int order, CaptureRows rows) throws Exception {
+        return itemRow(ref, stack, order, null, true, rows);
+    }
+
+    private static JsonObject itemRow(ItemRef ref, ItemStack stack, int order, String groupKey, boolean hidden,
+                                      CaptureRows rows) throws Exception {
         String key = ref.key();
         int limit = rows.attempt("items", key, order, "stack_limit", stack::getMaxStackSize, 64);
         int durability = rows.attempt("items", key, order, "durability", stack::getMaxDamage, 0);
-        JsonArray ores = rows.attempt("items", key, order, "ore_names", () -> {
+        boolean hasEffect = rows.attempt("items", key, order, "has_effect", () -> stack.copy().hasEffect(0), false);
+        JsonArray ores = hidden ? new JsonArray() : rows.attempt("items", key, order, "ore_names", () -> {
             JsonArray names = new JsonArray();
             for (int id : OreDictionary.getOreIDs(stack)) names.add(new JsonPrimitive(OreDictionary.getOreName(id)));
             return names;
         }, new JsonArray());
-        return object("key", key, "registry", ref.registry(), "meta", ref.meta(), "nbt", ref.nbt(),
+        JsonObject row = object("key", key, "registry", ref.registry(), "meta", ref.meta(), "nbt", ref.nbt(),
                 "modId", modId(ref.registry()), "neiOrder", order, "groupKey", groupKey, "stackLimit", limit,
                 "durability", durability, "ores", ores, "iconKey", ref.iconKey());
+        if (hasEffect) row.addProperty("hasEffect", true);
+        if (hidden) row.addProperty("hidden", true);
+        return row;
     }
 
     static JsonObject fluidRow(FluidRef ref, Fluid fluid) {

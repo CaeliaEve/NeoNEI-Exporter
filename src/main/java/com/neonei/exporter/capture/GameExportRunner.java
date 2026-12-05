@@ -38,8 +38,16 @@ public final class GameExportRunner implements ExportRunner {
                 }
                 case DATA, ALL -> {
                     var catalog = new ItemFluidCollector().collect(session);
-                    recipes.collect(session, false);
-                    collectDomains(session, catalog, false);
+                    var hidden = new HiddenItemCollector(catalog.indexedKeys());
+                    recipes.collectHiddenCatalysts(session, hidden);
+                    session.setItemObserver(hidden::recordReferenced);
+                    try {
+                        recipes.collect(session, false);
+                        collectDomains(session, catalog, false);
+                    } finally {
+                        session.setItemObserver(null);
+                    }
+                    hidden.flush(session, catalog, true, true, ctx.mode() == ExportMode.ALL);
                     if (ctx.mode() == ExportMode.ALL) {
                         recipes.collectIconTargets(session, catalog);
                         new IconCollector().collect(session, catalog);

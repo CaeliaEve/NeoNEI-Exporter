@@ -135,6 +135,7 @@ class EntityKeyAndIoTest {
         assertEquals(diagnostic + "\n", Files.readString(dump.resolve("diagnostics.jsonl")));
         assertArrayEquals(new byte[]{0, 1, 2}, readTar(Files.readAllBytes(dump.resolve("icons.tar"))).get(icon + ".png"));
         assertFalse(Files.exists(dump.resolve("block_textures.tar")));
+        assertFalse(Files.exists(dump.resolve("animations.json")));
         JsonObject manifest = new JsonParser().parse(Files.readString(dump.resolve("manifest.json"))).getAsJsonObject();
         assertEquals("neonei.dump", manifest.get("format").getAsString());
         assertEquals(1, manifest.get("version").getAsInt());
@@ -146,6 +147,64 @@ class EntityKeyAndIoTest {
         for (String count : List.of("domains", "locales", "icons", "diagnostics")) {
             assertEquals(1, counts.get(count).getAsInt(), count);
         }
+    }
+
+    @Test
+    void publishesAnimationSequencesAndDeduplicatesTarFrames(@TempDir Path root) throws IOException {
+        String item = "i_0123456789abcdef", block = "b_fedcba9876543210";
+        String itemFrame = item + "_f01", blockFrame = block + "_f01";
+        byte[] base = {1, 2, 3}, frame = {4, 5, 6};
+        Path dump = root.resolve("animated"), staging = root.resolve("animated.tmp");
+        try (DumpWriter writer = new DumpWriter(dump, ExportMode.ALL, "en_US", new JsonObject())) {
+            writer.writeIcon(item, base);
+            writer.writeIcon(itemFrame, frame);
+            writer.writeIcon(itemFrame, new byte[]{99});
+            writer.writeBlockTexture(block, base);
+            writer.writeBlockTexture(blockFrame, frame);
+            writer.writeBlockTexture(blockFrame, new byte[]{99});
+            writer.writeAnimation(item, List.of(item, itemFrame, item), new int[]{50, 200, 100});
+            writer.writeAnimation(item, List.of(item, itemFrame), new int[]{50, 50});
+            writer.writeAnimation(block, List.of(block, blockFrame), new int[]{75, 125});
+
+            assertThrows(IllegalArgumentException.class, () -> writer.writeIcon(item + "_f1", frame));
+            assertThrows(IllegalArgumentException.class, () -> writer.writeBlockTexture(block + "_f001", frame));
+            assertThrows(IllegalArgumentException.class,
+                    () -> writer.writeAnimation(itemFrame, List.of(item, itemFrame), new int[]{50, 50}));
+            assertThrows(IllegalArgumentException.class,
+                    () -> writer.writeAnimation(item, List.of(item, item + "_f1"), new int[]{50, 50}));
+            assertThrows(IllegalArgumentException.class,
+                    () -> writer.writeAnimation(item, List.of(item), new int[]{50}));
+            assertThrows(IllegalArgumentException.class,
+                    () -> writer.writeAnimation(item, List.of(item, itemFrame), new int[]{50}));
+            assertThrows(IllegalArgumentException.class,
+                    () -> writer.writeAnimation(item, List.of(item, itemFrame), new int[]{50, 0}));
+
+            assertFalse(Files.exists(dump));
+            assertFalse(Files.exists(staging.resolve("animations.json")));
+            writer.finish();
+        }
+        assertFalse(Files.exists(staging));
+        assertFalse(Files.exists(dump.resolve("animations.json.part")));
+        assertEquals(new JsonParser().parse("""
+                {
+                  "i_0123456789abcdef": {
+                    "frames": ["i_0123456789abcdef", "i_0123456789abcdef_f01", "i_0123456789abcdef"],
+                    "frameTimesMs": [50, 200, 100]
+                  },
+                  "b_fedcba9876543210": {
+                    "frames": ["b_fedcba9876543210", "b_fedcba9876543210_f01"],
+                    "frameTimesMs": [75, 125]
+                  }
+                }
+                """), new JsonParser().parse(Files.readString(dump.resolve("animations.json"))));
+        for (var archive : Map.of("icons.tar", item, "block_textures.tar", block).entrySet()) {
+            var entries = readTar(Files.readAllBytes(dump.resolve(archive.getKey())));
+            assertEquals(List.of(archive.getValue() + ".png", archive.getValue() + "_f01.png"),
+                    List.copyOf(entries.keySet()));
+            assertArrayEquals(frame, entries.get(archive.getValue() + "_f01.png"));
+        }
+        var manifest = new JsonParser().parse(Files.readString(dump.resolve("manifest.json"))).getAsJsonObject();
+        assertEquals(2, manifest.getAsJsonObject("counts").get("icons").getAsInt());
     }
 
     @Test

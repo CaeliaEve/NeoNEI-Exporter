@@ -32,6 +32,7 @@ final class Ae2RecipeAdapter extends NeiRecipeEnrichment {
         return switch (className.substring(PREFIX.length())) {
             case "NEIAEShapedRecipeHandler" -> "shaped";
             case "NEIAEShapelessRecipeHandler" -> "shapeless";
+            case "NEIFacadeRecipeHandler" -> "facade";
             case "NEIInscriberRecipeHandler" -> "inscriber";
             case "NEIWorldCraftingHandler" -> WORLD;
             default -> null;
@@ -129,6 +130,11 @@ final class Ae2RecipeAdapter extends NeiRecipeEnrichment {
     @Override void enrich(String machine, Object cached, Object source, RecipeRow row)
             throws ReflectiveOperationException {
         Object ingredients = field(cached, "ingredients");
+        if ("facade".equals(machine)) {
+            row.properties.addProperty("machine", "facade");
+            grid(row, ingredients, true, 3, 25, 6);
+            return;
+        }
         if (!"inscriber".equals(machine)) {
             grid(row, ingredients, "shaped".equals(machine), 3, 25, 6);
             return;

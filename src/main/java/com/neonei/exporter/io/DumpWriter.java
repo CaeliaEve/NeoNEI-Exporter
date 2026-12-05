@@ -1,6 +1,8 @@
 package com.neonei.exporter.io;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import com.neonei.exporter.job.ExportMode;
 
 import java.io.BufferedOutputStream;
@@ -35,8 +37,9 @@ import static java.nio.file.StandardOpenOption.WRITE;
 /** One export worker writes rows in order. Closing without finish rolls back the staging directory. */
 public final class DumpWriter implements Closeable {
     private static final Pattern COMPONENT = Pattern.compile("[a-zA-Z0-9_-]+");
-    private static final Pattern ICON_KEY = Pattern.compile("[if]_[a-f0-9]{16}");
-    private static final Pattern BLOCK_TEXTURE_KEY = Pattern.compile("b_[a-f0-9]{16}");
+    private static final Pattern ICON_KEY = Pattern.compile("[if]_[a-f0-9]{16}(_f[0-9]{2})?");
+    private static final Pattern BLOCK_TEXTURE_KEY = Pattern.compile("b_[a-f0-9]{16}(_f[0-9]{2})?");
+    private static final Pattern ANIMATION_KEY = Pattern.compile("[ifb]_[a-f0-9]{16}");
 
     public enum Section {
         ITEMS("items", "items"), FLUIDS("fluids", "fluids"), ORE_DICT("ore_dict", "oreGroups"),
@@ -59,7 +62,9 @@ public final class DumpWriter implements Closeable {
     private final Instant createdAt = Instant.now();
     private final Map<String, Long> counts = new LinkedHashMap<>();
     private final Map<String, BufferedWriter> streams = new LinkedHashMap<>();
+    private final Map<String, JsonObject> animations = new LinkedHashMap<>();
     private final List<Closeable> resources = new ArrayList<>();
+    private final Set<String> iconKeys = new HashSet<>();
     private final Set<String> blockTextureKeys = new HashSet<>();
     private BufferedWriter diagnostics;
     private TarWriter icons;
@@ -119,9 +124,13 @@ public final class DumpWriter implements Closeable {
     public void writeIcon(String iconKey, byte[] png) throws IOException {
         requireOpen();
         if (icons == null) throw new IllegalStateException("This mode does not write icons");
-        if (!ICON_KEY.matcher(iconKey).matches()) throw new IllegalArgumentException("Invalid icon key");
+        if (iconKey == null || !ICON_KEY.matcher(iconKey).matches())
+            throw new IllegalArgumentException("Invalid icon key");
+        if (iconKeys.contains(iconKey)) return;
+        Objects.requireNonNull(png, "png");
         try {
             icons.addEntry(iconKey + ".png", png);
+            iconKeys.add(iconKey);
             increment("icons");
         } catch (IOException failure) {
             failed = true;
@@ -149,6 +158,29 @@ public final class DumpWriter implements Closeable {
         }
     }
 
+    public void writeAnimation(String baseKey, List<String> frames, int[] frameTimesMs) throws IOException {
+        requireOpen();
+        if (baseKey == null || !ANIMATION_KEY.matcher(baseKey).matches())
+            throw new IllegalArgumentException("Invalid animation base key");
+        if (frames == null || frameTimesMs == null || frames.size() < 2 || frames.size() != frameTimesMs.length)
+            throw new IllegalArgumentException("Invalid animation sequence length");
+        JsonArray keys = new JsonArray();
+        JsonArray times = new JsonArray();
+        int index = 0;
+        for (String frame : frames) {
+            if (frame == null || !(ICON_KEY.matcher(frame).matches() || BLOCK_TEXTURE_KEY.matcher(frame).matches()))
+                throw new IllegalArgumentException("Invalid animation frame key");
+            int duration = frameTimesMs[index++];
+            if (duration <= 0) throw new IllegalArgumentException("Invalid animation frame time");
+            keys.add(new JsonPrimitive(frame));
+            times.add(new JsonPrimitive(duration));
+        }
+        JsonObject animation = new JsonObject();
+        animation.add("frames", keys);
+        animation.add("frameTimesMs", times);
+        animations.putIfAbsent(baseKey, animation);
+    }
+
     public void writeDiagnostic(JsonObject row) throws IOException {
         requireOpen();
         if (diagnostics == null) openDiagnostics();
@@ -169,10 +201,12 @@ public final class DumpWriter implements Closeable {
         try {
             requireOpen();
             closeResources();
-            Path temporaryManifest = staging.resolve("manifest.json.part");
-            Files.write(temporaryManifest, JsonText.escapeUnpairedSurrogates(manifest().toString()).getBytes(UTF_8),
-                    CREATE_NEW, WRITE);
-            Files.move(temporaryManifest, staging.resolve("manifest.json"), ATOMIC_MOVE);
+            if (!animations.isEmpty()) {
+                JsonObject catalog = new JsonObject();
+                animations.forEach(catalog::add);
+                writeJson("animations.json", catalog);
+            }
+            writeJson("manifest.json", manifest());
             ensureTargetAbsent();
             Files.move(staging, outputDir, ATOMIC_MOVE);
             closed = true;
@@ -181,6 +215,12 @@ public final class DumpWriter implements Closeable {
             abort(failure);
             throw failure;
         }
+    }
+
+    private void writeJson(String name, JsonObject json) throws IOException {
+        Path part = staging.resolve(name + ".part");
+        Files.write(part, JsonText.escapeUnpairedSurrogates(json.toString()).getBytes(UTF_8), CREATE_NEW, WRITE);
+        Files.move(part, staging.resolve(name), ATOMIC_MOVE);
     }
 
     private boolean hasData() {
