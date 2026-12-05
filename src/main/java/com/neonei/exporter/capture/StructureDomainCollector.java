@@ -3,6 +3,7 @@ package com.neonei.exporter.capture;
 import blockrenderer6343.client.world.ClientFakePlayer;
 import blockrenderer6343.client.world.DummyWorld;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import com.gtnewhorizon.structurelib.StructureLibAPI;
@@ -18,6 +19,8 @@ import net.minecraft.init.Blocks;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.tileentity.TileEntity;
+import net.minecraft.world.IBlockAccess;
+import net.minecraft.world.biome.BiomeGenBase;
 import net.minecraft.world.chunk.Chunk;
 import net.minecraftforge.common.util.ForgeDirection;
 
@@ -32,22 +35,31 @@ final class StructureDomainCollector {
     private static final Position CONTROLLER_POS = new Position(0, 64, 0);
 
     record Position(int x, int y, int z) {}
+    private record PaletteKey(String item, String modelJson) {}
+    private record VisualState(Block block, int meta, int mteId, ForgeDirection frontFacing) {}
+
+    @FunctionalInterface
+    interface ModelAt {
+        JsonArray capture(Position p) throws Exception;
+    }
 
     void collect(CaptureSession session, boolean localeOnly) throws Exception {
         IMetaTileEntity[] machines = session.game(rows -> GregTechAPI.METATILEENTITIES.clone());
         int[] ids = java.util.stream.IntStream.range(0, machines.length)
                 .filter(id -> machines[id] instanceof IConstructable).toArray();
-        session.batches(DOMAIN, ids.length, localeOnly ? 512 : 64, (index, rows) -> {
-            int id = ids[index];
-            rows.attempt(DOMAIN, "gregtech", id, "controller", () -> {
-                controller(id, machines[id], rows, localeOnly);
-                return null;
-            }, null);
-        });
+        try (BlockModelCapturer capturer = localeOnly ? null : new BlockModelCapturer()) {
+            session.batches(DOMAIN, ids.length, localeOnly ? 512 : 64, (index, rows) -> {
+                int id = ids[index];
+                rows.attempt(DOMAIN, "gregtech", id, "controller", () -> {
+                    controller(id, machines[id], rows, localeOnly, capturer);
+                    return null;
+                }, null);
+            });
+        }
     }
 
-    private static void controller(int id, IMetaTileEntity machine, CaptureRows rows, boolean localeOnly)
-            throws Exception {
+    private static void controller(int id, IMetaTileEntity machine, CaptureRows rows, boolean localeOnly,
+                                   BlockModelCapturer capturer) throws Exception {
         ItemStack controller = machine.getStackForm(1).copy();
         String recordId = Integer.toString(id);
         String name = rows.attempt(DOMAIN, recordId, id, "name", () -> controller.copy().getDisplayName(), recordId);
@@ -62,7 +74,8 @@ final class StructureDomainCollector {
         Set<String> links = new LinkedHashSet<>();
         String key = DomainRows.link(links, controller);
         JsonObject preview = Loader.isModLoaded("blockrenderer6343")
-                ? rows.attempt(DOMAIN, key, id, "preview", () -> preview(id, machine, controller, trigger), null) : null;
+                ? rows.attempt(DOMAIN, key, id, "preview",
+                        () -> preview(id, machine, controller, trigger, capturer, rows), null) : null;
         JsonObject data = preview == null ? failedPreview() : preview;
         if (preview != null) for (var count : preview.getAsJsonArray("blockCounts"))
             links.add(count.getAsJsonObject().get("item").getAsString());
@@ -87,7 +100,7 @@ final class StructureDomainCollector {
     }
 
     /** Null item keys still contribute to the bounds and total block count. */
-    static JsonObject summarizeBlocks(Map<Position, String> blocks) {
+    static JsonObject summarizeBlocks(Map<Position, String> blocks, ModelAt modelAt) throws Exception {
         Map<String, Integer> counts = new TreeMap<>();
         int minX = Integer.MAX_VALUE, minY = minX, minZ = minX;
         int maxX = Integer.MIN_VALUE, maxY = maxX, maxZ = maxX;
@@ -115,29 +128,46 @@ final class StructureDomainCollector {
                     CONTROLLER_POS.z() - minZ));
         if (truncated) return summary;
 
-        Position origin = new Position(minX, minY, minZ);
-        JsonArray palette = new JsonArray();
-        Map<String, Integer> indices = new HashMap<>();
-        for (String item : counts.keySet()) {
-            indices.put(item, palette.size());
-            palette.add(new JsonPrimitive(item));
-        }
-        JsonArray voxels = new JsonArray();
         var order = Comparator.comparingInt(Position::y).thenComparingInt(Position::z).thenComparingInt(Position::x);
-        blocks.entrySet().stream().filter(entry -> entry.getValue() != null)
-                .sorted(Map.Entry.comparingByKey(order)).forEachOrdered(entry -> {
-                    Position p = entry.getKey();
-                    voxels.add(new JsonPrimitive(p.x() - origin.x()));
-                    voxels.add(new JsonPrimitive(p.y() - origin.y()));
-                    voxels.add(new JsonPrimitive(p.z() - origin.z()));
-                    voxels.add(new JsonPrimitive(indices.get(entry.getValue())));
-                });
+        var orderedBlocks = blocks.entrySet().stream().filter(entry -> entry.getValue() != null)
+                .sorted(Map.Entry.comparingByKey(order)).toList();
+        Map<PaletteKey, JsonArray> unique = new TreeMap<>(
+                Comparator.comparing(PaletteKey::item).thenComparing(PaletteKey::modelJson));
+        Map<JsonArray, String> modelJson = new IdentityHashMap<>();
+        List<PaletteKey> assignments = new ArrayList<>(orderedBlocks.size());
+        for (var entry : orderedBlocks) {
+            JsonArray model = modelAt.capture(entry.getKey());
+            // The capturer writes a fixed field order and keeps the render order within each pass.
+            String canonical = model == null ? "null" : modelJson.computeIfAbsent(model, JsonArray::toString);
+            PaletteKey key = new PaletteKey(entry.getValue(), canonical);
+            unique.putIfAbsent(key, model);
+            assignments.add(key);
+        }
+
+        JsonArray palette = new JsonArray();
+        JsonArray models = new JsonArray();
+        Map<PaletteKey, Integer> indices = new HashMap<>();
+        unique.forEach((key, model) -> {
+            indices.put(key, palette.size());
+            palette.add(new JsonPrimitive(key.item()));
+            models.add(model == null ? JsonNull.INSTANCE : model);
+        });
+        JsonArray voxels = new JsonArray();
+        for (int i = 0; i < orderedBlocks.size(); i++) {
+            Position p = orderedBlocks.get(i).getKey();
+            voxels.add(new JsonPrimitive(p.x() - minX));
+            voxels.add(new JsonPrimitive(p.y() - minY));
+            voxels.add(new JsonPrimitive(p.z() - minZ));
+            voxels.add(new JsonPrimitive(indices.get(assignments.get(i))));
+        }
         summary.add("palette", palette);
+        summary.add("models", models);
         summary.add("voxels", voxels);
         return summary;
     }
 
-    private static JsonObject preview(int id, IMetaTileEntity prototype, ItemStack controller, ItemStack trigger) {
+    private static JsonObject preview(int id, IMetaTileEntity prototype, ItemStack controller, ItemStack trigger,
+                                      BlockModelCapturer capturer, CaptureRows rows) throws Exception {
         GregTechAPI.addDummyWorld(PreviewWorld.class); // GT tests exact class identity.
         boolean updates = RunnableMachineUpdate.isCurrentThreadEnabled();
         try {
@@ -158,7 +188,7 @@ final class StructureDomainCollector {
                     throw new IllegalStateException("Controller identity changed");
                 constructable.construct(trigger.copy(), false);
                 world.budget.check(0, 64, 0);
-                return world.summary();
+                return world.summary(capturer, rows);
             }
         } finally {
             RunnableMachineUpdate.setCurrentThreadEnabled(updates);
@@ -242,7 +272,7 @@ final class StructureDomainCollector {
             if (budget != null) budget.check(x * 16, 64, z * 16);
             return super.getChunkFromChunkCoords(x, z);
         }
-        JsonObject summary() {
+        JsonObject summary(BlockModelCapturer capturer, CaptureRows rows) throws Exception {
             Map<Position, String> itemKeys = new HashMap<>();
             for (var entry : blocks.entrySet()) {
                 Position p = entry.getKey(); State s = entry.getValue();
@@ -257,8 +287,48 @@ final class StructureDomainCollector {
                 }
                 itemKeys.put(p, stack == null || stack.getItem() == null ? null : StackSerializer.item(stack.copy()).key());
             }
-            return summarizeBlocks(itemKeys);
+            PreviewAccess access = new PreviewAccess(this);
+            Map<VisualState, JsonArray> captured = new HashMap<>();
+            return summarizeBlocks(itemKeys, p -> CaptureRows.isolate(() -> {
+                State state = blocks.get(p);
+                VisualState key = tiles.get(p) instanceof IGregTechTileEntity base
+                        ? new VisualState(state.block(), state.meta(), base.getMetaTileID(), base.getFrontFacing())
+                        : new VisualState(state.block(), state.meta(), -1, null);
+                if (!captured.containsKey(key))
+                    captured.put(key, capturer.capture(state.block(), access, p.x(), p.y(), p.z(), rows));
+                return captured.get(key);
+            }, failure -> {}, null));
         }
         @Override public void close() { tiles.clear(); blocks.clear(); }
+    }
+
+    /** A view of the completed preview; GT renderers choose their real render pass for non-DummyWorld access. */
+    private record PreviewAccess(PreviewWorld world) implements IBlockAccess {
+        @Override public Block getBlock(int x, int y, int z) {
+            var state = world.blocks.get(new Position(x, y, z));
+            return state == null ? Blocks.air : state.block();
+        }
+        @Override public int getBlockMetadata(int x, int y, int z) {
+            var state = world.blocks.get(new Position(x, y, z));
+            return state == null ? 0 : state.meta();
+        }
+        @Override public TileEntity getTileEntity(int x, int y, int z) {
+            return world.tiles.get(new Position(x, y, z));
+        }
+        @Override public int getLightBrightnessForSkyBlocks(int x, int y, int z, int min) {
+            return 0x00f000f0;
+        }
+        @Override public int isBlockProvidingPowerTo(int x, int y, int z, int side) {
+            return getBlock(x, y, z).isProvidingStrongPower(this, x, y, z, side);
+        }
+        @Override public boolean isAirBlock(int x, int y, int z) {
+            return getBlock(x, y, z).isAir(this, x, y, z);
+        }
+        @Override public BiomeGenBase getBiomeGenForCoords(int x, int z) { return BiomeGenBase.plains; }
+        @Override public int getHeight() { return world.getHeight(); }
+        @Override public boolean extendedLevelsInChunkCache() { return false; }
+        @Override public boolean isSideSolid(int x, int y, int z, ForgeDirection side, boolean fallback) {
+            return y < 0 || y >= getHeight() ? fallback : getBlock(x, y, z).isSideSolid(this, x, y, z, side);
+        }
     }
 }

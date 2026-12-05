@@ -17,10 +17,12 @@ import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPOutputStream;
 
@@ -34,6 +36,7 @@ import static java.nio.file.StandardOpenOption.WRITE;
 public final class DumpWriter implements Closeable {
     private static final Pattern COMPONENT = Pattern.compile("[a-zA-Z0-9_-]+");
     private static final Pattern ICON_KEY = Pattern.compile("[if]_[a-f0-9]{16}");
+    private static final Pattern BLOCK_TEXTURE_KEY = Pattern.compile("b_[a-f0-9]{16}");
 
     public enum Section {
         ITEMS("items", "items"), FLUIDS("fluids", "fluids"), ORE_DICT("ore_dict", "oreGroups"),
@@ -57,8 +60,10 @@ public final class DumpWriter implements Closeable {
     private final Map<String, Long> counts = new LinkedHashMap<>();
     private final Map<String, BufferedWriter> streams = new LinkedHashMap<>();
     private final List<Closeable> resources = new ArrayList<>();
+    private final Set<String> blockTextureKeys = new HashSet<>();
     private BufferedWriter diagnostics;
     private TarWriter icons;
+    private TarWriter blockTextures;
     private boolean closed;
     private boolean failed;
 
@@ -118,6 +123,26 @@ public final class DumpWriter implements Closeable {
         try {
             icons.addEntry(iconKey + ".png", png);
             increment("icons");
+        } catch (IOException failure) {
+            failed = true;
+            throw failure;
+        }
+    }
+
+    public void writeBlockTexture(String key, byte[] png) throws IOException {
+        requireOpen();
+        if (!hasData()) throw new IllegalStateException("This mode does not write block textures");
+        if (key == null || !BLOCK_TEXTURE_KEY.matcher(key).matches())
+            throw new IllegalArgumentException("Invalid block texture key");
+        if (blockTextureKeys.contains(key)) return;
+        Objects.requireNonNull(png, "png");
+        try {
+            if (blockTextures == null) {
+                blockTextures = track(new TarWriter(new BufferedOutputStream(
+                        Files.newOutputStream(staging.resolve("block_textures.tar"), CREATE_NEW, WRITE))));
+            }
+            blockTextures.addEntry(key + ".png", png);
+            blockTextureKeys.add(key);
         } catch (IOException failure) {
             failed = true;
             throw failure;

@@ -41,6 +41,10 @@ final class CaptureRows {
         pending.add(writer -> writer.writeDomain(domain, row));
     }
 
+    void blockTexture(String key, byte[] png) {
+        pending.add(writer -> writer.writeBlockTexture(key, png));
+    }
+
     void warn(String stage, String handler, int index, String code, String message) {
         JsonObject row = object("stage", stage, "severity", "warn", "handler", handler,
                 "index", index, "code", code, "message", message);

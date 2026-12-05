@@ -45,6 +45,7 @@ class EntityKeyAndIoTest {
         assertEquals("fluid:Molten:Steel#ba7816bf8f01cfea", EntityKey.fluidKey("Molten:Steel", abc));
         assertEquals("i_968c5947068296b6", EntityKey.itemIconKey(item));
         assertEquals("f_eeb73ffd1974c7fe", EntityKey.fluidIconKey(EntityKey.fluidKey("Molten:Steel", null)));
+        assertEquals("b_ba7816bf8f01cfea", EntityKey.blockTextureKey(abc));
     }
 
     @Test
@@ -133,6 +134,7 @@ class EntityKeyAndIoTest {
         assertEquals("{\"name\":\"\u94a2\"}\n", ungzip(dump.resolve("locales/zh_CN.jsonl.gz")));
         assertEquals(diagnostic + "\n", Files.readString(dump.resolve("diagnostics.jsonl")));
         assertArrayEquals(new byte[]{0, 1, 2}, readTar(Files.readAllBytes(dump.resolve("icons.tar"))).get(icon + ".png"));
+        assertFalse(Files.exists(dump.resolve("block_textures.tar")));
         JsonObject manifest = new JsonParser().parse(Files.readString(dump.resolve("manifest.json"))).getAsJsonObject();
         assertEquals("neonei.dump", manifest.get("format").getAsString());
         assertEquals(1, manifest.get("version").getAsInt());
@@ -143,6 +145,51 @@ class EntityKeyAndIoTest {
         assertEquals(2, counts.get("items").getAsInt());
         for (String count : List.of("domains", "locales", "icons", "diagnostics")) {
             assertEquals(1, counts.get(count).getAsInt(), count);
+        }
+    }
+
+    @Test
+    void lazilyWritesAndDeduplicatesBlockTexturesInDataAndAll() throws IOException {
+        String first = "b_0123456789abcdef", second = "b_fedcba9876543210";
+        byte[] firstPng = {0, 1, 2};
+        byte[] secondPng = {3, 4, 5};
+        for (ExportMode mode : List.of(ExportMode.DATA, ExportMode.ALL)) {
+            Path dump = temp.resolve(mode.jsonName());
+            Path staging = temp.resolve(mode.jsonName() + ".tmp");
+            try (DumpWriter writer = new DumpWriter(dump, mode, "en_US", new JsonObject())) {
+                for (String invalid : List.of("i_0123456789abcdef", "b_0123456789abcdeF",
+                        "b_0123456789abcde", "b_0123456789abcdef\n", "../" + first)) {
+                    assertThrows(IllegalArgumentException.class, () -> writer.writeBlockTexture(invalid, firstPng));
+                }
+                assertFalse(Files.exists(staging.resolve("block_textures.tar")));
+
+                writer.writeBlockTexture(first, firstPng);
+                assertTrue(Files.exists(staging.resolve("block_textures.tar")));
+                writer.writeBlockTexture(first, new byte[]{99});
+                writer.writeBlockTexture(second, secondPng);
+                if (mode == ExportMode.ALL) writer.writeIcon("i_0123456789abcdef", firstPng);
+                writer.finish();
+            }
+            var archive = readTar(Files.readAllBytes(dump.resolve("block_textures.tar")));
+            assertEquals(List.of(first + ".png", second + ".png"), List.copyOf(archive.keySet()));
+            assertArrayEquals(firstPng, archive.get(first + ".png"));
+            assertArrayEquals(secondPng, archive.get(second + ".png"));
+            var manifest = new JsonParser().parse(Files.readString(dump.resolve("manifest.json"))).getAsJsonObject();
+            assertEquals(mode == ExportMode.ALL ? 1 : 0, manifest.getAsJsonObject("counts").get("icons").getAsInt());
+            assertEquals(mode == ExportMode.ALL, Files.exists(dump.resolve("icons.tar")));
+        }
+    }
+
+    @Test
+    void rejectsBlockTexturesInIconsAndLocaleModes() throws IOException {
+        for (ExportMode mode : List.of(ExportMode.ICONS, ExportMode.LOCALE)) {
+            Path dump = temp.resolve(mode.jsonName());
+            try (DumpWriter writer = new DumpWriter(dump, mode, "en_US", new JsonObject())) {
+                assertThrows(IllegalStateException.class,
+                        () -> writer.writeBlockTexture("b_0123456789abcdef", new byte[]{0}));
+                writer.finish();
+            }
+            assertFalse(Files.exists(dump.resolve("block_textures.tar")));
         }
     }
 
@@ -193,7 +240,7 @@ class EntityKeyAndIoTest {
             String name = (prefix.isEmpty() ? "" : prefix + "/") + field(archive, offset, 100);
             int size = Integer.parseInt(field(archive, offset + 124, 12), 8);
             int start = offset + 512;
-            entries.put(name, Arrays.copyOfRange(archive, start, start + size));
+            assertNull(entries.put(name, Arrays.copyOfRange(archive, start, start + size)), "Duplicate entry: " + name);
             offset = start + ((size + 511) / 512) * 512;
             assertArrayEquals(new byte[offset - start - size], Arrays.copyOfRange(archive, start + size, offset));
         }

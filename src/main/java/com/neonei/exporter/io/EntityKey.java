@@ -25,6 +25,10 @@ public final class EntityKey {
         return "f_" + hash16(fluidKey.getBytes(UTF_8));
     }
 
+    public static String blockTextureKey(byte[] png) {
+        return "b_" + hash16(png);
+    }
+
     private static String suffix(byte[] nbt) {
         return nbt == null || nbt.length == 0 ? "" : "#" + hash16(nbt);
     }
