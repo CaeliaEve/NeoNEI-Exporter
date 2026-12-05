@@ -28,6 +28,10 @@ import static com.neonei.exporter.capture.CaptureRows.object;
 
 final class StructureDomainCollector {
     private static final String DOMAIN = "structures";
+    private static final int MAX_VOXELS = 16384;
+    private static final Position CONTROLLER_POS = new Position(0, 64, 0);
+
+    record Position(int x, int y, int z) {}
 
     void collect(CaptureSession session, boolean localeOnly) throws Exception {
         IMetaTileEntity[] machines = session.game(rows -> GregTechAPI.METATILEENTITIES.clone());
@@ -70,14 +74,67 @@ final class StructureDomainCollector {
     }
 
     static JsonObject failedPreview() {
-        return object("dimensions", dimensions(0, 0, 0), "totalBlocks", 0,
+        return object("dimensions", xyz(0, 0, 0), "totalBlocks", 0,
                 "blockCounts", new JsonArray(), "previewOk", false);
     }
 
-    static JsonArray dimensions(int x, int y, int z) {
+    private static JsonArray xyz(int x, int y, int z) {
         JsonArray result = new JsonArray();
-        for (int size : new int[]{x, y, z}) result.add(new JsonPrimitive(size));
+        result.add(new JsonPrimitive(x));
+        result.add(new JsonPrimitive(y));
+        result.add(new JsonPrimitive(z));
         return result;
+    }
+
+    /** Null item keys still contribute to the bounds and total block count. */
+    static JsonObject summarizeBlocks(Map<Position, String> blocks) {
+        Map<String, Integer> counts = new TreeMap<>();
+        int minX = Integer.MAX_VALUE, minY = minX, minZ = minX;
+        int maxX = Integer.MIN_VALUE, maxY = maxX, maxZ = maxX;
+        int resolved = 0;
+        for (var entry : blocks.entrySet()) {
+            Position p = entry.getKey();
+            String item = entry.getValue();
+            if (item != null) {
+                counts.merge(item, 1, Integer::sum);
+                resolved++;
+            }
+            minX = Math.min(minX, p.x()); maxX = Math.max(maxX, p.x());
+            minY = Math.min(minY, p.y()); maxY = Math.max(maxY, p.y());
+            minZ = Math.min(minZ, p.z()); maxZ = Math.max(maxZ, p.z());
+        }
+        JsonArray rows = new JsonArray();
+        counts.forEach((item, count) -> rows.add(object("item", item, "count", count)));
+        boolean truncated = resolved > MAX_VOXELS;
+        JsonObject summary = object("dimensions", blocks.isEmpty() ? xyz(0, 0, 0)
+                        : xyz(maxX - minX + 1, maxY - minY + 1, maxZ - minZ + 1),
+                "totalBlocks", blocks.size(), "blockCounts", rows, "previewOk", true,
+                "voxelsTruncated", truncated);
+        if (blocks.containsKey(CONTROLLER_POS))
+            summary.add("controllerPos", xyz(CONTROLLER_POS.x() - minX, CONTROLLER_POS.y() - minY,
+                    CONTROLLER_POS.z() - minZ));
+        if (truncated) return summary;
+
+        Position origin = new Position(minX, minY, minZ);
+        JsonArray palette = new JsonArray();
+        Map<String, Integer> indices = new HashMap<>();
+        for (String item : counts.keySet()) {
+            indices.put(item, palette.size());
+            palette.add(new JsonPrimitive(item));
+        }
+        JsonArray voxels = new JsonArray();
+        var order = Comparator.comparingInt(Position::y).thenComparingInt(Position::z).thenComparingInt(Position::x);
+        blocks.entrySet().stream().filter(entry -> entry.getValue() != null)
+                .sorted(Map.Entry.comparingByKey(order)).forEachOrdered(entry -> {
+                    Position p = entry.getKey();
+                    voxels.add(new JsonPrimitive(p.x() - origin.x()));
+                    voxels.add(new JsonPrimitive(p.y() - origin.y()));
+                    voxels.add(new JsonPrimitive(p.z() - origin.z()));
+                    voxels.add(new JsonPrimitive(indices.get(entry.getValue())));
+                });
+        summary.add("palette", palette);
+        summary.add("voxels", voxels);
+        return summary;
     }
 
     private static JsonObject preview(int id, IMetaTileEntity prototype, ItemStack controller, ItemStack trigger) {
@@ -132,7 +189,6 @@ final class StructureDomainCollector {
 
     /** Owns every block and tile; no real-world placement, chunk updates, lighting, or ticking. */
     private static final class PreviewWorld extends DummyWorld implements AutoCloseable {
-        private record Position(int x, int y, int z) {}
         private record State(Block block, int meta) {}
         final PreviewBudget budget = new PreviewBudget(System.nanoTime() + TimeUnit.SECONDS.toNanos(2));
         private final Map<Position, State> blocks = new HashMap<>();
@@ -187,9 +243,7 @@ final class StructureDomainCollector {
             return super.getChunkFromChunkCoords(x, z);
         }
         JsonObject summary() {
-            Map<String, Integer> counts = new TreeMap<>();
-            int minX = Integer.MAX_VALUE, minY = minX, minZ = minX;
-            int maxX = Integer.MIN_VALUE, maxY = maxX, maxZ = maxX;
+            Map<Position, String> itemKeys = new HashMap<>();
             for (var entry : blocks.entrySet()) {
                 Position p = entry.getKey(); State s = entry.getValue();
                 budget.check(p.x(), p.y(), p.z());
@@ -201,17 +255,9 @@ final class StructureDomainCollector {
                     Item item = Item.getItemFromBlock(s.block());
                     if (item != null) stack = new ItemStack(item, 1, s.block().getDamageValue(this, p.x(), p.y(), p.z()));
                 }
-                if (stack != null && stack.getItem() != null)
-                    counts.merge(StackSerializer.item(stack.copy()).key(), 1, Integer::sum);
-                minX = Math.min(minX, p.x()); maxX = Math.max(maxX, p.x());
-                minY = Math.min(minY, p.y()); maxY = Math.max(maxY, p.y());
-                minZ = Math.min(minZ, p.z()); maxZ = Math.max(maxZ, p.z());
+                itemKeys.put(p, stack == null || stack.getItem() == null ? null : StackSerializer.item(stack.copy()).key());
             }
-            JsonArray rows = new JsonArray();
-            counts.forEach((item, count) -> rows.add(object("item", item, "count", count)));
-            return object("dimensions", blocks.isEmpty() ? dimensions(0, 0, 0)
-                            : dimensions(maxX - minX + 1, maxY - minY + 1, maxZ - minZ + 1),
-                    "totalBlocks", blocks.size(), "blockCounts", rows, "previewOk", true);
+            return summarizeBlocks(itemKeys);
         }
         @Override public void close() { tiles.clear(); blocks.clear(); }
     }
