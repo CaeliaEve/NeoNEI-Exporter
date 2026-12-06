@@ -1,5 +1,8 @@
 package com.neonei.exporter.capture;
 
+import gregtech.api.enums.Textures.InvisibleIcon;
+import gregtech.api.interfaces.IGT_ItemWithMaterialRenderer;
+import gregtech.api.util.GTUtility;
 import net.minecraft.block.Block;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.OpenGlHelper;
@@ -32,9 +35,12 @@ import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
@@ -42,10 +48,44 @@ import java.util.concurrent.TimeUnit;
 final class IconCollector {
     private static final int SIZE = 64;
     private static final int BATCH_SIZE = 16;
+    private static final int FBO_BUCKET_SIZE = 64;
     private static final long RENDER_BUDGET = TimeUnit.MILLISECONDS.toNanos(6);
-    private static final long SAMPLE_INTERVAL = TimeUnit.MILLISECONDS.toNanos(SpriteAnimationExtractor.TICK_MS);
     private static final String[] DYNAMIC_NAMES = {"animated", "cosmic", "halo", "spacetime", "infinity",
             "universium", "transcendent", "eternity", "magmatter"};
+
+    enum FboProfile {
+        TRANSCENDENT(36, 143),
+        RAINBOW_90(18, 250),
+        GAIA_180(18, 500),
+        GLITCH_2000(20, 100),
+        INFINITY(20, 50),
+        STANDARD(12, 100);
+
+        final int frames;
+        final int intervalMs;
+
+        FboProfile(int frames, int intervalMs) {
+            this.frames = frames;
+            this.intervalMs = intervalMs;
+        }
+
+        static FboProfile select(String subRendererName, String rendererName) {
+            FboProfile selected = forName(subRendererName);
+            return selected == STANDARD ? forName(rendererName) : selected;
+        }
+
+        private static FboProfile forName(String name) {
+            if (name == null) return STANDARD;
+            return switch (name) {
+                case "TranscendentMetalRenderer", "TranscendentalMetaItemRenderer" -> TRANSCENDENT;
+                case "RainbowOverlayRenderer", "RainbowOverlayMetaItemRenderer" -> RAINBOW_90;
+                case "GaiaSpiritRenderer" -> GAIA_180;
+                case "GlitchEffectRenderer", "GlitchEffectMetaItemRenderer" -> GLITCH_2000;
+                case "InfinityRenderer", "InfinityMetaItemRenderer" -> INFINITY;
+                default -> STANDARD;
+            };
+        }
+    }
 
     private record CapturedIcon(String key, BufferedImage frame0, SpriteAnimationExtractor.ExtractedAnimation animation,
                                 FboSamples samples) {
@@ -60,14 +100,15 @@ final class IconCollector {
         final String key;
         final int index;
         final ItemStack stack;
+        final FboProfile profile;
         final List<TimedFrame> frames = new ArrayList<>();
         boolean failed;
 
-        FboSamples(String key, int index, ItemStack stack, BufferedImage first) {
+        FboSamples(String key, int index, ItemStack stack, FboProfile profile) {
             this.key = key;
             this.index = index;
             this.stack = stack;
-            add(first);
+            this.profile = profile;
         }
 
         void add(BufferedImage image) {
@@ -77,11 +118,7 @@ final class IconCollector {
         SpriteAnimationExtractor.ExtractedAnimation animation() throws IOException {
             if (failed || frames.size() < 2) return null;
             int[] times = new int[frames.size()];
-            for (int i = 0; i < times.length - 1; i++) {
-                long elapsed = TimeUnit.NANOSECONDS.toMillis(frames.get(i + 1).capturedAt() - frames.get(i).capturedAt());
-                times[i] = (int) Math.min(Integer.MAX_VALUE, Math.max(1, elapsed));
-            }
-            times[times.length - 1] = times[times.length - 2];
+            Arrays.fill(times, profile.intervalMs);
             return SpriteAnimationExtractor.deduplicateFboFrames(frames.stream().map(TimedFrame::image).toList(), times);
         }
     }
@@ -91,6 +128,8 @@ final class IconCollector {
         int count = itemCount + catalog.fluids().size();
         Renderer renderer = new Renderer();
         Set<String> written = new HashSet<>();
+        Set<String> queued = new HashSet<>();
+        Map<FboProfile, List<FboSamples>> buckets = new EnumMap<>(FboProfile.class);
         try {
             session.progress("icons", 0, count);
             for (int start = 0; start < count;) {
@@ -118,61 +157,91 @@ final class IconCollector {
                     } while (index < count && index - from < BATCH_SIZE && System.nanoTime() < deadline);
                     return new Batch(index, images);
                 });
-                sampleFbo(session, rows, renderer, batch.images(), written);
                 for (CapturedIcon icon : batch.images()) {
                     session.ctx.checkCancelled();
                     if (written.contains(icon.key())) continue;
-                    var animation = icon.samples() == null ? icon.animation()
-                            : rows.attempt("icons", icon.key(), icon.samples().index, "encode_animation",
-                                    icon.samples()::animation, null);
-                    if (animation != null) {
-                        var frames = animation.uniqueFramesPng();
-                        for (int i = 0; i < frames.size(); i++) {
-                            session.ctx.checkCancelled();
-                            session.writer.writeIcon(animation.frameKey(icon.key(), i), frames.get(i));
-                        }
-                        session.writer.writeAnimation(icon.key(), animation.sequenceKeys(icon.key()),
-                                animation.frameTimesMs());
-                        written.add(icon.key());
-                    } else {
-                        BufferedImage frame0 = icon.frame0();
-                        if (icon.samples() != null && !visible(frame0)) {
-                            frame0 = rows.attempt("icons", icon.key(), icon.samples().index, "render_icon",
-                                    () -> session.render(() -> renderer.item(icon.samples().stack)), null);
-                            if (frame0 == null) continue;
-                        }
-                        BufferedImage image = frame0;
-                        byte[] png = rows.attempt("icons", icon.key(), -1, "encode_png",
-                                () -> SpriteAnimationExtractor.png(image), null);
-                        if (png != null) {
-                            session.writer.writeIcon(icon.key(), png);
-                            written.add(icon.key());
+                    FboSamples samples = icon.samples();
+                    if (samples == null) {
+                        writeIcon(session, rows, icon, written);
+                    } else if (queued.add(icon.key())) {
+                        var bucket = buckets.computeIfAbsent(samples.profile, ignored -> new ArrayList<>());
+                        bucket.add(samples);
+                        if (bucket.size() == FBO_BUCKET_SIZE) {
+                            flushFbo(session, rows, renderer, samples.profile, bucket, written, queued);
                         }
                     }
                 }
                 rows.flush(session.writer);
                 start = batch.next();
-                session.progress("icons", start, count);
+                if (start < count) session.progress("icons", start, count);
             }
+            for (var entry : buckets.entrySet()) {
+                if (entry.getValue().isEmpty()) continue;
+                CaptureRows rows = session.newRows();
+                flushFbo(session, rows, renderer, entry.getKey(), entry.getValue(), written, queued);
+                rows.flush(session.writer);
+            }
+            if (count > 0) session.progress("icons", count, count);
         } finally {
             if (count > 0) session.ctx.enqueueRenderCleanup(renderer::close);
         }
     }
 
-    private static void sampleFbo(CaptureSession session, CaptureRows rows, Renderer renderer,
-                                  List<CapturedIcon> icons, Set<String> written) throws Exception {
-        Set<String> batchKeys = new HashSet<>();
-        List<FboSamples> active = new ArrayList<>();
-        for (CapturedIcon icon : icons) {
-            if (!written.contains(icon.key()) && batchKeys.add(icon.key()) && icon.samples() != null)
-                active.add(icon.samples());
+    private static void writeIcon(CaptureSession session, CaptureRows rows, CapturedIcon icon, Set<String> written)
+            throws Exception {
+        String key = icon.key();
+        var animation = icon.animation();
+        if (animation != null) {
+            var frames = animation.uniqueFramesPng();
+            for (int i = 0; i < frames.size(); i++) {
+                session.ctx.checkCancelled();
+                session.writer.writeIcon(animation.frameKey(key, i), frames.get(i));
+            }
+            session.writer.writeAnimation(key, animation.sequenceKeys(key), animation.frameTimesMs());
+        } else {
+            byte[] png = rows.attempt("icons", key, -1, "encode_png",
+                    () -> SpriteAnimationExtractor.png(icon.frame0()), null);
+            if (png == null) return;
+            session.writer.writeIcon(key, png);
         }
-        for (int sample = 1; sample < SpriteAnimationExtractor.MAX_FBO_FRAMES && !active.isEmpty(); sample++) {
-            // Advance on real client ticks, which also advances wall-clock shaders. Never sleep on the render thread
-            // or change the live atlas, world time, or mod animation counters.
-            long delay = active.get(active.size() - 1).frames.get(sample - 1).capturedAt()
-                    + SAMPLE_INTERVAL - System.nanoTime();
-            if (delay > 0) TimeUnit.NANOSECONDS.sleep(delay);
+        written.add(key);
+    }
+
+    private static void flushFbo(CaptureSession session, CaptureRows rows, Renderer renderer, FboProfile profile,
+                                 List<FboSamples> bucket, Set<String> written, Set<String> queued) throws Exception {
+        List<FboSamples> active = new ArrayList<>(bucket);
+        active.removeIf(item -> written.contains(item.key));
+        sampleFbo(session, rows, renderer, profile, active);
+        for (FboSamples item : bucket) {
+            session.ctx.checkCancelled();
+            queued.remove(item.key);
+            if (written.contains(item.key)) continue;
+            var animation = rows.attempt("icons", item.key, item.index, "encode_animation", item::animation, null);
+            BufferedImage frame0 = item.frames.isEmpty() ? null : item.frames.get(0).image();
+            if (animation == null && (frame0 == null || !visible(frame0))) {
+                frame0 = rows.attempt("icons", item.key, item.index, "render_icon",
+                        () -> session.render(() -> renderer.item(item.stack)), null);
+                if (frame0 == null) continue;
+            }
+            writeIcon(session, rows, new CapturedIcon(item.key, frame0, animation), written);
+        }
+        bucket.clear();
+    }
+
+    private static void sampleFbo(CaptureSession session, CaptureRows rows, Renderer renderer, FboProfile profile,
+                                  List<FboSamples> active) throws Exception {
+        long intervalNanos = TimeUnit.MILLISECONDS.toNanos(profile.intervalMs);
+        long capturedAt = 0;
+        for (int sample = 0; sample < profile.frames && !active.isEmpty(); sample++) {
+            session.ctx.checkCancelled();
+            if (sample > 0) {
+                // Only the worker waits, and each round uses frame zero to avoid cumulative drift.
+                long target = capturedAt + sample * intervalNanos;
+                for (long delay; (delay = target - System.nanoTime()) > 0;) {
+                    session.ctx.checkCancelled();
+                    TimeUnit.NANOSECONDS.sleep(Math.min(delay, TimeUnit.MILLISECONDS.toNanos(50)));
+                }
+            }
             for (int start = 0; start < active.size();) {
                 int from = start;
                 start = session.render(() -> {
@@ -190,6 +259,7 @@ final class IconCollector {
                 });
             }
             active.removeIf(item -> item.failed);
+            if (sample == 0 && !active.isEmpty()) capturedAt = active.get(0).frames.get(0).capturedAt();
         }
     }
 
@@ -198,23 +268,34 @@ final class IconCollector {
         String key = target.iconKey();
         ItemStack stack = target.value();
         if (target.fallback() == null) {
-            boolean flat = CaptureRows.isolate(() -> !(stack.getItem() instanceof ItemBlock) && !customRenderer(stack),
-                    failure -> {}, false);
-            var animation = flat ? CaptureRows.isolate(() -> stack.getItem().requiresMultipleRenderPasses()
-                    ? multiPassAnimation(stack) : flatAnimation(stack), failure -> {}, null) : null;
-            if (animation != null) return new CapturedIcon(key, null, animation);
-            if ((!flat || primordialMana(stack))
-                    && CaptureRows.isolate(() -> shouldSampleAnimatedFbo(stack), failure -> {}, false)) {
-                BufferedImage first = CaptureRows.isolate(
-                        () -> renderer.drawItem(Minecraft.getMinecraft(), stack.copy(), true), failure -> {}, null);
-                if (first != null) return new CapturedIcon(key, first, null, new FboSamples(key, index, stack, first));
-            }
-            return new CapturedIcon(key, renderer.item(stack), null);
+            CapturedIcon animated = CaptureRows.isolate(() -> animatedItemIcon(stack, key, index), failure -> {}, null);
+            return animated != null ? animated : new CapturedIcon(key, renderer.item(stack), null);
         }
         // Some tab stacks have no usable sprite. Keep the tab's key if its catalyst renders instead.
         BufferedImage primary = rows.attempt("icons", key, index, "category_icon_fallback",
                 () -> renderer.item(stack), null);
         return new CapturedIcon(key, primary != null ? primary : renderer.item(target.fallback()), null);
+    }
+
+    private static CapturedIcon animatedItemIcon(ItemStack stack, String key, int index) throws Exception {
+        Item item = stack.getItem();
+        IItemRenderer renderer = inventoryRenderer(stack);
+        if (renderer == null && !(item instanceof ItemBlock)) {
+            var animation = CaptureRows.isolate(() -> item.requiresMultipleRenderPasses()
+                    ? multiPassAnimation(stack) : flatAnimation(stack), failure -> {}, null);
+            if (animation != null) return new CapturedIcon(key, null, animation);
+            if (!primordialMana(stack)) return null;
+        }
+        boolean gtMeta = renderer != null && hasType(item.getClass(), "gregtech.api.items.MetaGeneratedItem");
+        String subRenderer = renderer != null
+                ? CaptureRows.isolate(() -> gtSubRendererName(renderer, stack), failure -> {}, null) : null;
+        if (gtMeta && "GeneratedMaterialRenderer".equals(subRenderer)) {
+            var animation = CaptureRows.isolate(() -> gtMaterialAnimation(stack), failure -> {}, null);
+            if (animation != null) return new CapturedIcon(key, null, animation);
+        }
+        FboProfile profile = FboProfile.select(subRenderer, renderer == null ? null : renderer.getClass().getSimpleName());
+        if (profile == FboProfile.STANDARD && !shouldSampleAnimatedFbo(stack, renderer, gtMeta, subRenderer)) return null;
+        return new CapturedIcon(key, null, null, new FboSamples(key, index, stack, profile));
     }
 
     private static SpriteAnimationExtractor.ExtractedAnimation flatAnimation(ItemStack stack) {
@@ -241,19 +322,53 @@ final class IconCollector {
             IIcon icon = icons[pass];
             if (icon == null) continue; // Forge skips passes that return no icon.
             int tint = item.getColorFromItemStack(stack, pass);
-            var layer = animatedSprite(icon)
-                    ? SpriteAnimationExtractor.atlasLayer((TextureAtlasSprite) icon, tint, SIZE)
-                    : SpriteAnimationExtractor.Layer.still(spriteFile(mc, icon, stack.getItemSpriteNumber() == 0, tint));
+            var layer = spriteLayer(mc, icon, stack.getItemSpriteNumber() == 0, tint);
             if (layer == null) return null;
             layers.add(layer);
         }
         return SpriteAnimationExtractor.composite(layers, SIZE, SIZE);
     }
 
-    static boolean shouldSampleAnimatedFbo(ItemStack stack) throws Exception {
+    private static SpriteAnimationExtractor.ExtractedAnimation gtMaterialAnimation(ItemStack stack) throws IOException {
+        if (!(stack.getItem() instanceof IGT_ItemWithMaterialRenderer material)) return null;
+        int meta = stack.getItemDamage();
+        int passes = material.requiresMultipleRenderPasses() ? material.getRenderPasses(meta) : 1;
+        IIcon[] icons = new IIcon[passes * 2];
+        boolean animated = false;
+        for (int pass = 0; pass < passes; pass++) {
+            IIcon base = material.getIcon(meta, pass), overlay = material.getOverlayIcon(meta, pass);
+            if (overlay == InvisibleIcon.INVISIBLE_ICON) overlay = null;
+            icons[pass * 2] = base;
+            icons[pass * 2 + 1] = overlay;
+            animated |= animatedSprite(base) || animatedSprite(overlay);
+        }
+        // Filled items may render a fluid layer between the base and overlay.
+        if (!animated || GTUtility.getFluidForFilledItem(stack, true) != null) return null;
+
+        short[] rgba = material.getRGBa(stack);
+        int tint = (rgba[0] & 255) << 16 | (rgba[1] & 255) << 8 | (rgba[2] & 255);
+        boolean blocks = material.getSpriteNumber() == 0;
+        Minecraft mc = Minecraft.getMinecraft();
+        List<SpriteAnimationExtractor.Layer> layers = new ArrayList<>();
+        for (int i = 0; i < icons.length; i++) {
+            if (icons[i] == null) continue;
+            var layer = spriteLayer(mc, icons[i], blocks, i % 2 == 0 ? tint : 0xFFFFFF);
+            if (layer == null) return null;
+            layers.add(layer);
+        }
+        return SpriteAnimationExtractor.composite(layers, SIZE, SIZE);
+    }
+
+    private static SpriteAnimationExtractor.Layer spriteLayer(Minecraft mc, IIcon icon, boolean blocks, int tint)
+            throws IOException {
+        return animatedSprite(icon) ? SpriteAnimationExtractor.atlasLayer((TextureAtlasSprite) icon, tint, SIZE)
+                : SpriteAnimationExtractor.Layer.still(spriteFile(mc, icon, blocks, tint));
+    }
+
+    private static boolean shouldSampleAnimatedFbo(ItemStack stack, IItemRenderer renderer, boolean gtMeta,
+                                                   String subRenderer) throws Exception {
         Item item = stack.getItem();
         if (primordialMana(stack)) return true;
-        IItemRenderer renderer = inventoryRenderer(stack);
         if (renderer == null && !(item instanceof ItemBlock)) return false;
 
         if (renderer != null && (hasType(item.getClass(), "ICosmicRenderItem")
@@ -261,9 +376,9 @@ final class IconCollector {
                 || hasType(renderer.getClass(), "IHaloRenderItem")
                 || renderer.getClass().getSimpleName().toLowerCase(Locale.ROOT).contains("animat"))) return true;
 
-        boolean gtMeta = renderer != null && hasType(item.getClass(), "gregtech.api.items.MetaGeneratedItem");
         if (gtMeta && (dynamicName(renderer.getClass().getSimpleName())
-                || CaptureRows.isolate(() -> gtRendererIsDynamic(renderer, stack), failure -> {}, false))) return true;
+                || (subRenderer != null && !subRenderer.equals("GeneratedMaterialRenderer")
+                        && !subRenderer.equals("DefaultItemRenderer")))) return true;
 
         IIcon base = CaptureRows.isolate(stack::getIconIndex, failure -> {}, null);
         if (animatedSprite(base) || (gtMeta && dynamicIcon(base))) return true;
@@ -273,7 +388,7 @@ final class IconCollector {
             IIcon icon = CaptureRows.isolate(() -> item.getIcon(stack, number), failure -> {}, null);
             if (animatedSprite(icon) || (gtMeta && dynamicIcon(icon))) return true;
         }
-        if (gtMeta && (dynamicName(item.getUnlocalizedName(stack)) || gtTexturesAreDynamic(stack))) return true;
+        if (gtMeta && (dynamicName(item.getUnlocalizedName(stack)) || gtTexturesAreDynamic(stack, passes))) return true;
 
         if (item instanceof ItemBlock && stack.getItemSpriteNumber() == 0) {
             Block block = Block.getBlockFromItem(item);
@@ -290,18 +405,16 @@ final class IconCollector {
         return stack.getItemDamage() == 15 && hasType(stack.getItem().getClass(), "thaumcraft.common.items.ItemResource");
     }
 
-    private static boolean gtRendererIsDynamic(IItemRenderer renderer, ItemStack stack) throws ReflectiveOperationException {
+    private static String gtSubRendererName(IItemRenderer renderer, ItemStack stack) throws ReflectiveOperationException {
         // GT's Forge renderer dispatches to a different renderer for each metadata value.
-        if (!renderer.getClass().getName().equals("gregtech.common.render.items.MetaGeneratedItemRenderer")) return false;
+        if (!renderer.getClass().getName().equals("gregtech.common.render.items.MetaGeneratedItemRenderer")) return null;
         var lookup = renderer.getClass().getDeclaredMethod("getRendererForItemStack", ItemStack.class);
         lookup.setAccessible(true);
         Object selected = lookup.invoke(renderer, stack);
-        if (selected == null) return false;
-        String name = selected.getClass().getSimpleName();
-        return dynamicName(name) || (!name.equals("GeneratedMaterialRenderer") && !name.equals("DefaultItemRenderer"));
+        return selected == null ? null : selected.getClass().getSimpleName();
     }
 
-    private static boolean gtTexturesAreDynamic(ItemStack stack) throws Exception {
+    private static boolean gtTexturesAreDynamic(ItemStack stack, int passes) throws Exception {
         Item item = stack.getItem();
         Class<?> type = item.getClass();
         int meta = stack.getItemDamage();
@@ -315,9 +428,12 @@ final class IconCollector {
             if (animatedSprite(icon) || dynamicIcon(icon)) return true;
         }
         for (String getter : List.of("getIcon", "getOverlayIcon")) {
-            IIcon icon = CaptureRows.isolate(() -> (IIcon) type.getMethod(getter, int.class, int.class)
-                    .invoke(item, meta, 0), failure -> {}, null);
-            if (animatedSprite(icon) || dynamicIcon(icon)) return true;
+            for (int pass = 0; pass < Math.max(1, passes); pass++) {
+                int number = pass;
+                IIcon icon = CaptureRows.isolate(() -> (IIcon) type.getMethod(getter, int.class, int.class)
+                        .invoke(item, meta, number), failure -> {}, null);
+                if (animatedSprite(icon) || dynamicIcon(icon)) return true;
+            }
         }
         return false;
     }

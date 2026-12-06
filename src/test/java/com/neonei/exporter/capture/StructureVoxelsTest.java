@@ -315,6 +315,9 @@ class StructureVoxelsTest {
         };
         assertArrayEquals(new double[]{0.75, 0.375, 0.25},
                 transformTesrVertex(matrix, 0.25, 0.5, 0.5), 1e-9);
+        matrix[11] = 2;
+        assertArrayEquals(new double[]{0.375, 0.1875, 0.125},
+                transformTesrVertex(matrix, 0.25, 0.5, 0.5), 1e-9);
     }
 
     @Test void convertsATesrTriangleToAQuadByRepeatingItsLastVertex() {
@@ -342,6 +345,7 @@ class StructureVoxelsTest {
         translated[12] = -0.125f;
         assertNull(tesrQuad(List.of(a, b, c), translated, -1));
         assertNull(tesrQuad(List.of(a, b, new TesrVertex(0, 1, Double.NaN, 0, 1, null)), IDENTITY, -1));
+        assertNull(tesrQuad(List.of(a, b, new TesrVertex(0, 1, 0, 0, Double.POSITIVE_INFINITY, null)), IDENTITY, -1));
         assertNull(quadCoordinates(tesrQuad(List.of(a, b, a), IDENTITY, -1), FULL_TEXTURE_UV));
     }
 

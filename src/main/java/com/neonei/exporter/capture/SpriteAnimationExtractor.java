@@ -19,12 +19,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.IntFunction;
+import java.util.function.IntUnaryOperator;
 
 final class SpriteAnimationExtractor {
     static final int MAX_UNIQUE_FRAMES = 64;
     static final int MAX_SEQUENCE_LENGTH = 128;
-    static final int MAX_FBO_FRAMES = 12;
+    static final int MAX_SPRITE_FRAMES = 32;
     static final int TICK_MS = 50;
+
+    private record Playback(int[] indices, int[] ticks) {}
 
     /** Pass pixels are already scaled and tinted; the arrays describe playback in atlas ticks. */
     record Layer(List<int[]> frames, int[] indices, int[] ticks) {
@@ -70,16 +73,9 @@ final class SpriteAnimationExtractor {
             if (sprite == null || !sprite.hasAnimationMetadata()) return null;
             int count = sprite.getFrameCount(), width = sprite.getIconWidth(), height = sprite.getIconHeight();
             if (count <= 1 || width <= 0 || height <= 0) return null;
-            var meta = Metadata.read(sprite);
-            int explicit = meta == null ? 0 : meta.getFrameCount();
-            int length = explicit > 0 ? Math.min(explicit, MAX_SEQUENCE_LENGTH) : Math.min(count, MAX_UNIQUE_FRAMES);
-            int[] indices = new int[length], ticks = new int[length];
-            for (int i = 0; i < length; i++) {
-                indices[i] = explicit > 0 ? meta.getFrameIndex(i) : i;
-                ticks[i] = explicit > 0 ? meta.getFrameTimeSingle(i) : meta == null ? 2 : meta.getFrameTime();
-            }
+            Playback playback = atlasPlayback(Metadata.read(sprite), count);
             return extractFrames(index -> framePixels(sprite, index), count, width, height,
-                    indices, ticks, tint, targetSize);
+                    playback.indices(), playback.ticks(), tint, targetSize);
         } catch (IOException | RuntimeException | LinkageError unavailable) {
             return null;
         }
@@ -87,21 +83,23 @@ final class SpriteAnimationExtractor {
 
     static ExtractedAnimation extractFromFrames(List<int[]> rawFrames, int width, int height, int[] frameIndices,
                                                 int[] frameTicks, int tint, int targetSize) throws IOException {
-        return extractFrames(rawFrames::get, rawFrames.size(), width, height, frameIndices, frameTicks, tint, targetSize);
+        if (frameIndices.length != frameTicks.length) return null;
+        Playback playback = spritePlayback(rawFrames.size(), frameIndices.length, i -> frameIndices[i], i -> frameTicks[i]);
+        return extractFrames(rawFrames::get, rawFrames.size(), width, height,
+                playback.indices(), playback.ticks(), tint, targetSize);
     }
 
     static Layer atlasLayer(TextureAtlasSprite sprite, int tint, int size) {
         var meta = Metadata.read(sprite);
         int count = sprite.getFrameCount(), width = sprite.getIconWidth(), height = sprite.getIconHeight();
         if (meta == null || count <= 0 || width <= 0 || height <= 0) return null;
-        int explicit = meta.getFrameCount();
-        int length = explicit > 0 ? explicit : count;
-        if (length > MAX_SEQUENCE_LENGTH) return null;
+        if (count <= MAX_SPRITE_FRAMES && meta.getFrameCount() > MAX_SEQUENCE_LENGTH) return null;
+        Playback playback = atlasPlayback(meta, count);
+        int[] indices = playback.indices();
         List<int[]> frames = new ArrayList<>();
         Map<Integer, Integer> converted = new HashMap<>();
-        int[] indices = new int[length], ticks = new int[length];
-        for (int i = 0; i < length; i++) {
-            int raw = explicit > 0 ? meta.getFrameIndex(i) : i;
+        for (int i = 0; i < indices.length; i++) {
+            int raw = indices[i];
             if (raw < 0 || raw >= count) return null;
             Integer index = converted.get(raw);
             if (index == null) {
@@ -112,9 +110,39 @@ final class SpriteAnimationExtractor {
                 frames.add(pixels(image(argb, width, height, tint, size)));
             }
             indices[i] = index;
-            ticks[i] = explicit > 0 ? meta.getFrameTimeSingle(i) : meta.getFrameTime();
         }
-        return new Layer(frames, indices, ticks);
+        return new Layer(frames, indices, playback.ticks());
+    }
+
+    private static Playback atlasPlayback(AnimationMetadataSection meta, int count) {
+        int explicit = meta == null ? 0 : meta.getFrameCount();
+        if (explicit > 0) return spritePlayback(count, explicit, meta::getFrameIndex, meta::getFrameTimeSingle);
+        int ticks = meta == null ? 2 : meta.getFrameTime();
+        return spritePlayback(count, count, i -> i, i -> ticks);
+    }
+
+    private static Playback spritePlayback(int count, int length, IntUnaryOperator frameAt, IntUnaryOperator ticksAt) {
+        return count > MAX_SPRITE_FRAMES ? stridePlayback(length, frameAt, ticksAt)
+                : playback(Math.min(length, MAX_SEQUENCE_LENGTH), 1, frameAt, ticksAt);
+    }
+
+    private static Playback stridePlayback(int length, IntUnaryOperator frameAt, IntUnaryOperator ticksAt) {
+        return playback(length, length == 0 ? 1 : (length - 1) / MAX_SPRITE_FRAMES + 1, frameAt, ticksAt);
+    }
+
+    private static Playback playback(int length, int stride, IntUnaryOperator frameAt, IntUnaryOperator ticksAt) {
+        int samples = length == 0 ? 0 : (length - 1) / stride + 1;
+        int[] indices = new int[samples], ticks = new int[samples];
+        for (int sample = 0, start = 0; start < length; sample++) {
+            int end = start + Math.min(stride, length - start);
+            indices[sample] = frameAt.applyAsInt(start);
+            // Hold the sampled frame for every step it represents, including a shorter final group.
+            long duration = 0;
+            for (int i = start; i < end; i++) duration += Math.max(1, ticksAt.applyAsInt(i));
+            ticks[sample] = (int) Math.min(Integer.MAX_VALUE, duration);
+            start = end;
+        }
+        return new Playback(indices, ticks);
     }
 
     private static int[] framePixels(TextureAtlasSprite sprite, int frame) {
@@ -124,21 +152,17 @@ final class SpriteAnimationExtractor {
 
     static ExtractedAnimation composite(List<Layer> layers, int width, int height) throws IOException {
         int[] positions = new int[layers.size()], remaining = new int[layers.size()];
+        int[][] timeline = new int[MAX_SEQUENCE_LENGTH][];
+        int[] ticks = new int[MAX_SEQUENCE_LENGTH];
         for (int i = 0; i < remaining.length; i++) remaining[i] = Math.max(1, layers.get(i).ticks()[0]);
-        FrameSequence output = new FrameSequence();
         for (int event = 0; event < MAX_SEQUENCE_LENGTH; event++) {
             long duration = Long.MAX_VALUE;
-            int[] argb = new int[width * height];
             for (int i = 0; i < layers.size(); i++) {
-                Layer layer = layers.get(i);
-                int[] over = layer.frames().get(layer.indices()[positions[i]]);
-                for (int p = 0; p < argb.length; p++) argb[p] = sourceOver(argb[p], over[p]);
-                if (layer.indices().length > 1) duration = Math.min(duration, remaining[i]);
+                if (layers.get(i).indices().length > 1) duration = Math.min(duration, remaining[i]);
             }
             if (duration == Long.MAX_VALUE) return null;
-            int index = output.intern(png(image(argb, width, height, 0xFFFFFF, 0)));
-            if (index < 0) return null;
-            output.append(index, duration * TICK_MS);
+            timeline[event] = positions.clone();
+            ticks[event] = (int) duration;
 
             // Every tick up to the next pass transition has the same composite.
             boolean wrapped = true;
@@ -152,10 +176,30 @@ final class SpriteAnimationExtractor {
                 }
                 wrapped &= positions[i] == 0 && remaining[i] == Math.max(1, layer.ticks()[0]);
             }
-            if (wrapped) return output.animation();
+            if (wrapped) {
+                Playback playback = stridePlayback(event + 1, i -> i, i -> ticks[i]);
+                return composite(layers, width, height, timeline, playback);
+            }
         }
         // An incomplete joint cycle would loop with incorrect timings.
         return null;
+    }
+
+    private static ExtractedAnimation composite(List<Layer> layers, int width, int height, int[][] timeline,
+                                                Playback playback) throws IOException {
+        FrameSequence output = new FrameSequence();
+        for (int step = 0; step < playback.indices().length; step++) {
+            int[] positions = timeline[playback.indices()[step]];
+            int[] argb = new int[width * height];
+            for (int i = 0; i < layers.size(); i++) {
+                Layer layer = layers.get(i);
+                int[] over = layer.frames().get(layer.indices()[positions[i]]);
+                for (int p = 0; p < argb.length; p++) argb[p] = sourceOver(argb[p], over[p]);
+            }
+            int index = output.intern(png(image(argb, width, height, 0xFFFFFF, 0)));
+            output.append(index, (long) playback.ticks()[step] * TICK_MS);
+        }
+        return output.animation();
     }
 
     private static int sourceOver(int under, int over) {
@@ -174,7 +218,7 @@ final class SpriteAnimationExtractor {
     static ExtractedAnimation deduplicateFboFrames(List<BufferedImage> frames, int[] timesMs) throws IOException {
         if (frames.size() != timesMs.length) return null;
         FrameSequence output = new FrameSequence();
-        for (int i = 0; i < Math.min(frames.size(), MAX_FBO_FRAMES); i++) {
+        for (int i = 0; i < Math.min(frames.size(), MAX_UNIQUE_FRAMES); i++) {
             output.append(output.intern(png(frames.get(i))), timesMs[i]);
         }
         return output.animation();
