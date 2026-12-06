@@ -23,7 +23,15 @@ import java.util.function.IntFunction;
 final class SpriteAnimationExtractor {
     static final int MAX_UNIQUE_FRAMES = 64;
     static final int MAX_SEQUENCE_LENGTH = 128;
+    static final int MAX_FBO_FRAMES = 12;
     static final int TICK_MS = 50;
+
+    /** Pass pixels are already scaled and tinted; the arrays describe playback in atlas ticks. */
+    record Layer(List<int[]> frames, int[] indices, int[] ticks) {
+        static Layer still(BufferedImage image) {
+            return new Layer(List.of(pixels(image)), new int[]{0}, new int[]{1});
+        }
+    }
 
     record ExtractedAnimation(List<byte[]> uniqueFramesPng, int[] sequenceToUniqueIndex, int[] frameTimesMs) {
         String frameKey(String baseKey, int index) {
@@ -70,10 +78,8 @@ final class SpriteAnimationExtractor {
                 indices[i] = explicit > 0 ? meta.getFrameIndex(i) : i;
                 ticks[i] = explicit > 0 ? meta.getFrameTimeSingle(i) : meta == null ? 2 : meta.getFrameTime();
             }
-            return extractFrames(index -> {
-                int[][] mipmaps = sprite.getFrameTextureData(index);
-                return mipmaps == null || mipmaps.length == 0 ? null : mipmaps[0];
-            }, count, width, height, indices, ticks, tint, targetSize);
+            return extractFrames(index -> framePixels(sprite, index), count, width, height,
+                    indices, ticks, tint, targetSize);
         } catch (IOException | RuntimeException | LinkageError unavailable) {
             return null;
         }
@@ -84,17 +90,103 @@ final class SpriteAnimationExtractor {
         return extractFrames(rawFrames::get, rawFrames.size(), width, height, frameIndices, frameTicks, tint, targetSize);
     }
 
+    static Layer atlasLayer(TextureAtlasSprite sprite, int tint, int size) {
+        var meta = Metadata.read(sprite);
+        int count = sprite.getFrameCount(), width = sprite.getIconWidth(), height = sprite.getIconHeight();
+        if (meta == null || count <= 0 || width <= 0 || height <= 0) return null;
+        int explicit = meta.getFrameCount();
+        int length = explicit > 0 ? explicit : count;
+        if (length > MAX_SEQUENCE_LENGTH) return null;
+        List<int[]> frames = new ArrayList<>();
+        Map<Integer, Integer> converted = new HashMap<>();
+        int[] indices = new int[length], ticks = new int[length];
+        for (int i = 0; i < length; i++) {
+            int raw = explicit > 0 ? meta.getFrameIndex(i) : i;
+            if (raw < 0 || raw >= count) return null;
+            Integer index = converted.get(raw);
+            if (index == null) {
+                int[] argb = framePixels(sprite, raw);
+                if (argb == null || argb.length != (long) width * height) return null;
+                index = frames.size();
+                converted.put(raw, index);
+                frames.add(pixels(image(argb, width, height, tint, size)));
+            }
+            indices[i] = index;
+            ticks[i] = explicit > 0 ? meta.getFrameTimeSingle(i) : meta.getFrameTime();
+        }
+        return new Layer(frames, indices, ticks);
+    }
+
+    private static int[] framePixels(TextureAtlasSprite sprite, int frame) {
+        int[][] mipmaps = sprite.getFrameTextureData(frame);
+        return mipmaps == null || mipmaps.length == 0 ? null : mipmaps[0];
+    }
+
+    static ExtractedAnimation composite(List<Layer> layers, int width, int height) throws IOException {
+        int[] positions = new int[layers.size()], remaining = new int[layers.size()];
+        for (int i = 0; i < remaining.length; i++) remaining[i] = Math.max(1, layers.get(i).ticks()[0]);
+        FrameSequence output = new FrameSequence();
+        for (int event = 0; event < MAX_SEQUENCE_LENGTH; event++) {
+            long duration = Long.MAX_VALUE;
+            int[] argb = new int[width * height];
+            for (int i = 0; i < layers.size(); i++) {
+                Layer layer = layers.get(i);
+                int[] over = layer.frames().get(layer.indices()[positions[i]]);
+                for (int p = 0; p < argb.length; p++) argb[p] = sourceOver(argb[p], over[p]);
+                if (layer.indices().length > 1) duration = Math.min(duration, remaining[i]);
+            }
+            if (duration == Long.MAX_VALUE) return null;
+            int index = output.intern(png(image(argb, width, height, 0xFFFFFF, 0)));
+            if (index < 0) return null;
+            output.append(index, duration * TICK_MS);
+
+            // Every tick up to the next pass transition has the same composite.
+            boolean wrapped = true;
+            for (int i = 0; i < layers.size(); i++) {
+                Layer layer = layers.get(i);
+                if (layer.indices().length == 1) continue;
+                remaining[i] -= (int) duration;
+                if (remaining[i] == 0) {
+                    positions[i] = (positions[i] + 1) % layer.indices().length;
+                    remaining[i] = Math.max(1, layer.ticks()[positions[i]]);
+                }
+                wrapped &= positions[i] == 0 && remaining[i] == Math.max(1, layer.ticks()[0]);
+            }
+            if (wrapped) return output.animation();
+        }
+        // An incomplete joint cycle would loop with incorrect timings.
+        return null;
+    }
+
+    private static int sourceOver(int under, int over) {
+        int alpha = over >>> 24, previous = under >>> 24;
+        if (alpha == 0) return under;
+        if (alpha == 255 || previous == 0) return over;
+        int top = alpha * 255, bottom = previous * (255 - alpha), total = top + bottom;
+        int result = ((total + 127) / 255) << 24;
+        for (int shift = 0; shift <= 16; shift += 8) {
+            int channel = (((over >>> shift) & 255) * top + ((under >>> shift) & 255) * bottom + total / 2) / total;
+            result |= channel << shift;
+        }
+        return result;
+    }
+
+    static ExtractedAnimation deduplicateFboFrames(List<BufferedImage> frames, int[] timesMs) throws IOException {
+        if (frames.size() != timesMs.length) return null;
+        FrameSequence output = new FrameSequence();
+        for (int i = 0; i < Math.min(frames.size(), MAX_FBO_FRAMES); i++) {
+            output.append(output.intern(png(frames.get(i))), timesMs[i]);
+        }
+        return output.animation();
+    }
+
     private static ExtractedAnimation extractFrames(IntFunction<int[]> rawFrames, int frameCount, int width, int height,
                                                      int[] frameIndices, int[] frameTicks, int tint, int targetSize)
             throws IOException {
         if (width <= 0 || height <= 0 || frameIndices.length != frameTicks.length) return null;
         int limit = Math.min(frameIndices.length, MAX_SEQUENCE_LENGTH);
-        int[] sequence = new int[limit], times = new int[limit];
-        int length = 0;
-        List<byte[]> pngs = new ArrayList<>();
+        FrameSequence output = new FrameSequence();
         Map<Integer, Integer> indices = new HashMap<>();
-        Map<ByteBuffer, Integer> hashes = new HashMap<>();
-        MessageDigest digest = sha256();
         for (int i = 0; i < limit; i++) {
             int frame = frameIndices[i];
             if (frame < 0 || frame >= frameCount) continue;
@@ -102,18 +194,34 @@ final class SpriteAnimationExtractor {
             if (index == null) {
                 int[] pixels = rawFrames.apply(frame);
                 if (pixels == null || pixels.length != (long) width * height) continue;
-                byte[] png = png(image(pixels, width, height, tint, targetSize));
-                ByteBuffer hash = ByteBuffer.wrap(digest.digest(png));
-                index = hashes.get(hash);
-                if (index == null) {
-                    if (pngs.size() >= MAX_UNIQUE_FRAMES) break;
-                    index = pngs.size();
-                    hashes.put(hash, index);
-                    pngs.add(png);
-                }
+                index = output.intern(png(image(pixels, width, height, tint, targetSize)));
+                if (index < 0) break;
                 indices.put(frame, index);
             }
-            long duration = (long) Math.max(1, frameTicks[i]) * TICK_MS;
+            output.append(index, (long) Math.max(1, frameTicks[i]) * TICK_MS);
+        }
+        return output.animation();
+    }
+
+    private static final class FrameSequence {
+        private final List<byte[]> pngs = new ArrayList<>();
+        private final Map<ByteBuffer, Integer> hashes = new HashMap<>();
+        private final MessageDigest digest = sha256();
+        private final int[] sequence = new int[MAX_SEQUENCE_LENGTH], times = new int[MAX_SEQUENCE_LENGTH];
+        private int length;
+
+        int intern(byte[] png) {
+            ByteBuffer hash = ByteBuffer.wrap(digest.digest(png));
+            Integer index = hashes.get(hash);
+            if (index != null) return index;
+            if (pngs.size() >= MAX_UNIQUE_FRAMES) return -1;
+            index = pngs.size();
+            hashes.put(hash, index);
+            pngs.add(png);
+            return index;
+        }
+
+        void append(int index, long duration) {
             if (length > 0 && sequence[length - 1] == index) {
                 times[length - 1] = (int) Math.min(Integer.MAX_VALUE, times[length - 1] + duration);
             } else {
@@ -121,8 +229,19 @@ final class SpriteAnimationExtractor {
                 times[length++] = (int) Math.min(Integer.MAX_VALUE, duration);
             }
         }
-        if (pngs.size() <= 1 || length <= 1) return null;
-        return new ExtractedAnimation(List.copyOf(pngs), Arrays.copyOf(sequence, length), Arrays.copyOf(times, length));
+
+        ExtractedAnimation animation() {
+            if (pngs.size() <= 1) return null;
+            return new ExtractedAnimation(List.copyOf(pngs), Arrays.copyOf(sequence, length), Arrays.copyOf(times, length));
+        }
+    }
+
+    static byte[] tintedPng(BufferedImage source, int tint, int size) throws IOException {
+        return png(image(pixels(source), source.getWidth(), source.getHeight(), tint, size));
+    }
+
+    private static int[] pixels(BufferedImage source) {
+        return source.getRGB(0, 0, source.getWidth(), source.getHeight(), null, 0, source.getWidth());
     }
 
     static BufferedImage image(int[] source, int width, int height, int tint, int targetSize) {

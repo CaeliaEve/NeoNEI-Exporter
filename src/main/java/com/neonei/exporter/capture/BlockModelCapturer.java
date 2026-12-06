@@ -3,24 +3,35 @@ package com.neonei.exporter.capture;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
+import com.gtnewhorizon.gtnhlib.client.renderer.CallbackTessellator;
 import com.gtnewhorizon.gtnhlib.client.renderer.CapturingTessellator;
 import com.gtnewhorizon.gtnhlib.client.renderer.LocalTessellator;
 import com.gtnewhorizon.gtnhlib.client.renderer.TessellatorManager;
+import com.gtnewhorizon.gtnhlib.client.renderer.cel.model.quad.ModelQuad;
 import com.gtnewhorizon.gtnhlib.client.renderer.cel.model.quad.ModelQuadView;
+import com.gtnewhorizon.gtnhlib.client.renderer.tessellator.TessellatorCallback;
 import com.neonei.exporter.io.EntityKey;
 import cpw.mods.fml.relauncher.ReflectionHelper;
 import net.minecraft.block.Block;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.model.ModelBase;
+import net.minecraft.client.model.ModelRenderer;
+import net.minecraft.client.renderer.GLAllocation;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.renderer.RenderBlocks;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.renderer.texture.TextureMap;
 import net.minecraft.client.renderer.texture.TextureUtil;
+import net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher;
+import net.minecraft.client.renderer.tileentity.TileEntitySpecialRenderer;
 import net.minecraft.client.resources.IResourceManager;
+import net.minecraft.client.shader.Framebuffer;
+import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.ResourceLocation;
 import net.minecraft.world.IBlockAccess;
 import net.minecraftforge.client.ForgeHooksClient;
 import net.minecraftforge.client.MinecraftForgeClient;
+import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL15;
@@ -33,12 +44,15 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -51,16 +65,19 @@ import static com.neonei.exporter.capture.CaptureRows.object;
 /** Captures client render geometry and detaches it from the renderer before the worker writes the dump. */
 final class BlockModelCapturer implements AutoCloseable {
     private static final int MAX_QUADS = 512;
+    private static final int MAX_TESR_TEXTURE_SIDE = 1024;
+    static final UvBounds FULL_TEXTURE_UV = new UvBounds(0, 1, 0, 1);
     private static final boolean LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
     private static final int[] PACK_SETTINGS = {
             GL11.GL_PACK_ALIGNMENT, GL11.GL_PACK_ROW_LENGTH, GL11.GL_PACK_SKIP_PIXELS, GL11.GL_PACK_SKIP_ROWS
     };
 
     private final Map<TextureAtlasSprite, Texture> textures = new IdentityHashMap<>();
+    private final Map<Integer, Texture> tesrTextures = new HashMap<>();
     private final Set<String> queuedTextureKeys = new HashSet<>();
     private SpriteIndex atlas;
     private TextureMap atlasMap;
-    private AtlasPixels atlasPixels;
+    private TexturePixels atlasPixels;
     private boolean atlasReadAttempted;
     private boolean closed;
     private Field worldRenderPass;
@@ -120,6 +137,11 @@ final class BlockModelCapturer implements AutoCloseable {
             ForgeHooksClient.setRenderPass(previousRenderPass);
             worldRenderPass.setInt(null, previousWorldPass);
         }
+        if (model.size() == 0) {
+            TileEntity te = access.getTileEntity(x, y, z);
+            TileEntitySpecialRenderer tesr = TileEntityRendererDispatcher.instance.getSpecialRenderer(te);
+            if (tesr != null) captureTesr(te, tesr, model, usedTextures);
+        }
         if (model.size() == 0) return null;
         for (Texture texture : usedTextures.values()) {
             if (!queuedTextureKeys.add(texture.key())) continue;
@@ -175,18 +197,271 @@ final class BlockModelCapturer implements AutoCloseable {
         }
     }
 
+    private void captureTesr(TileEntity te, TileEntitySpecialRenderer tesr, JsonArray model,
+                             Map<String, Texture> usedTextures) throws ReflectiveOperationException {
+        if (GL11.glGetInteger(GL11.GL_LIST_INDEX) != 0) return;
+        Set<ModelRenderer> parts = Collections.newSetFromMap(new IdentityHashMap<>());
+        // Even the initial attempt can compile a cold part; don't leave an empty list in the renderer.
+        findModelParts(tesr, 2, parts);
+        var callback = new TesrCapture(Minecraft.getMinecraft().getResourceManager(), model, usedTextures);
+        if (parts.isEmpty()) {
+            renderTesr(te, tesr, callback);
+            return;
+        }
+        Field compiled = ReflectionHelper.findField(ModelRenderer.class, "compiled", "field_78812_q");
+        Field displayList = ReflectionHelper.findField(ModelRenderer.class, "displayList", "field_78811_r");
+        List<ModelList> lists = new ArrayList<>(parts.size());
+        for (ModelRenderer part : parts)
+            lists.add(new ModelList(part, compiled.getBoolean(part), displayList.getInt(part)));
+
+        renderTesrWithModelLists(te, tesr, callback, lists, compiled, displayList, false);
+        if (model.size() == 0 && lists.stream().anyMatch(ModelList::compiled))
+            renderTesrWithModelLists(te, tesr, callback, lists, compiled, displayList, true);
+    }
+
+    private static void findModelParts(Object owner, int depth, Set<ModelRenderer> parts)
+            throws IllegalAccessException {
+        if (owner instanceof ModelRenderer part) {
+            if (!parts.add(part) || depth == 0 || part.childModels == null) return;
+            for (Object child : part.childModels)
+                if (child instanceof ModelRenderer) findModelParts(child, depth - 1, parts);
+            return;
+        }
+        if (depth == 0) return;
+        if (owner instanceof ModelBase base && base.boxList != null) {
+            // boxList also holds child parts registered with this model.
+            for (Object part : base.boxList)
+                if (part instanceof ModelRenderer renderer) parts.add(renderer);
+        }
+        for (Class<?> type = owner.getClass(); type != Object.class; type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                Class<?> fieldType = field.getType();
+                boolean array = fieldType.isArray();
+                Class<?> modelType = array ? fieldType.getComponentType() : fieldType;
+                if (!ModelBase.class.isAssignableFrom(modelType) && !ModelRenderer.class.isAssignableFrom(modelType))
+                    continue;
+                try {
+                    field.setAccessible(true);
+                } catch (RuntimeException inaccessible) {
+                    continue;
+                }
+                Object value = field.get(Modifier.isStatic(field.getModifiers()) ? null : owner);
+                if (value instanceof Object[] models) {
+                    for (Object part : models) if (part != null) findModelParts(part, depth - 1, parts);
+                } else if (value != null) {
+                    findModelParts(value, depth - 1, parts);
+                }
+            }
+        }
+    }
+
+    private record ModelList(ModelRenderer part, boolean compiled, int id) {}
+
+    private void renderTesrWithModelLists(TileEntity te, TileEntitySpecialRenderer tesr, TesrCapture callback,
+                                         List<ModelList> lists, Field compiled, Field displayList, boolean retry)
+            throws IllegalAccessException {
+        try {
+            if (retry) {
+                for (ModelList list : lists) {
+                    // ModelRenderer allocates a fresh scratch ID on recompilation.
+                    displayList.setInt(list.part(), 0);
+                    compiled.setBoolean(list.part(), false);
+                }
+            }
+            renderTesr(te, tesr, callback);
+        } finally {
+            Set<Integer> scratchLists = new HashSet<>();
+            for (ModelList list : lists) {
+                int scratch = displayList.getInt(list.part());
+                compiled.setBoolean(list.part(), list.compiled());
+                displayList.setInt(list.part(), list.id());
+                if (scratch > 0 && scratch != list.id()) scratchLists.add(scratch);
+            }
+            for (ModelList list : lists) scratchLists.remove(list.id());
+            for (int scratch : scratchLists) {
+                try {
+                    GLAllocation.deleteDisplayLists(scratch);
+                } catch (NullPointerException untracked) {
+                    // Some modded parts allocate a GL list without registering it with GLAllocation.
+                    GL11.glDeleteLists(scratch, 1);
+                }
+            }
+        }
+    }
+
+    private void renderTesr(TileEntity te, TileEntitySpecialRenderer tesr, TesrCapture callback) {
+        try (GlStateGuard guard = new GlStateGuard(null)) {
+            Framebuffer scratch = null;
+            try {
+                guard.gui(); // Push the matrices, including an identity modelview, and set white.
+                if (OpenGlHelper.isFramebufferEnabled()) {
+                    scratch = new Framebuffer(1, 1, true);
+                    scratch.bindFramebuffer(true);
+                } else {
+                    GL11.glViewport(0, 0, 0, 0);
+                }
+                GL11.glColorMask(false, false, false, false);
+                GL11.glDepthMask(false);
+                GL11.glStencilMask(0);
+                GL11.glDisable(GL11.GL_BLEND);
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, atlasMap.getGlTextureId());
+                TessellatorManager.startCapturingDirect(callback);
+                try {
+                    tesr.renderTileEntityAt(te, 0, 0, 0, 0);
+                } finally {
+                    try {
+                        TessellatorManager.stopCapturingDirect();
+                    } finally {
+                        // A ModelBox or mod renderer can throw after starting a list.
+                        if (GL11.glGetInteger(GL11.GL_LIST_INDEX) != 0) GL11.glEndList();
+                    }
+                }
+            } finally {
+                if (scratch != null) scratch.deleteFramebuffer();
+            }
+        }
+    }
+
+    record TesrVertex(double x, double y, double z, double u, double v, Integer color) {}
+
+    private final class TesrCapture implements TessellatorCallback {
+        private final IResourceManager resources;
+        private final JsonArray model;
+        private final Map<String, Texture> usedTextures;
+        private final List<TesrVertex> vertices = new ArrayList<>();
+        private final FloatBuffer glValues = BufferUtils.createFloatBuffer(16);
+        private final float[] matrix = new float[16];
+        private int stride;
+        private double u, v;
+        private Integer color;
+
+        TesrCapture(IResourceManager resources, JsonArray model, Map<String, Texture> usedTextures) {
+            this.resources = resources;
+            this.model = model;
+            this.usedTextures = usedTextures;
+        }
+
+        @Override public boolean onStartDrawing(CallbackTessellator tess, int mode) {
+            vertices.clear();
+            stride = mode == GL11.GL_QUADS ? 4 : mode == GL11.GL_TRIANGLES ? 3 : 0;
+            u = v = Double.NaN;
+            color = null;
+            return true;
+        }
+
+        @Override public void onTextureUV(CallbackTessellator tess, double u, double v) {
+            this.u = u;
+            this.v = v;
+        }
+
+        @Override public void onColor(CallbackTessellator tess, int r, int g, int b, int a) {
+            color = nativeColor(r, g, b, a);
+        }
+
+        @Override public void onVertex(CallbackTessellator tess, double x, double y, double z) {
+            if (stride != 0 && model.size() < MAX_QUADS && vertices.size() < MAX_QUADS * stride) {
+                vertices.add(new TesrVertex(x + tess.getXOffset(), y + tess.getYOffset(), z + tess.getZOffset(),
+                        u, v, color));
+            }
+        }
+
+        @Override public boolean onDraw(CallbackTessellator tess) {
+            try {
+                if (stride != 0 && vertices.size() >= stride && model.size() < MAX_QUADS) {
+                    glValues.clear();
+                    GL11.glGetFloat(GL11.GL_MODELVIEW_MATRIX, glValues);
+                    glValues.get(matrix);
+                    glValues.clear();
+                    GL11.glGetFloat(GL11.GL_CURRENT_COLOR, glValues);
+                    int glColor = nativeColor(colorByte(0), colorByte(1), colorByte(2), colorByte(3));
+                    int textureId = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+                    int pass = GL11.glIsEnabled(GL11.GL_BLEND) ? 1 : 0;
+                    if (textureId > 0) {
+                        boolean inAtlas = textureId == atlasMap.getGlTextureId();
+                        for (int i = 0; i + stride <= vertices.size() && model.size() < MAX_QUADS; i += stride) {
+                            ModelQuad quad = tesrQuad(vertices.subList(i, i + stride), matrix, glColor);
+                            if (quad == null) continue;
+                            SpriteRegion sprite = inAtlas ? atlas.resolve(quad) : null;
+                            if (inAtlas && sprite == null) continue;
+                            JsonArray coordinates = quadCoordinates(quad, inAtlas ? sprite.uv() : FULL_TEXTURE_UV);
+                            if (coordinates == null) continue;
+                            Texture texture = inAtlas ? texture(sprite.sprite(), resources) : tesrTexture(textureId);
+                            if (texture == null) continue;
+                            usedTextures.putIfAbsent(texture.key(), texture);
+                            model.add(encodeQuad(quad, texture.key(), pass, coordinates));
+                        }
+                    }
+                }
+                return false;
+            } finally {
+                // Returning false bypasses DirectTessellator.draw() and its reset.
+                tess.reset();
+            }
+        }
+
+        private int colorByte(int index) {
+            return Math.round(Math.max(0, Math.min(1, glValues.get(index))) * 255);
+        }
+    }
+
+    static double[] transformTesrVertex(float[] m, double x, double y, double z) {
+        double w = m[3] * x + m[7] * y + m[11] * z + m[15];
+        if (!Double.isFinite(w) || w == 0) w = Double.NaN;
+        return new double[]{
+                (m[0] * x + m[4] * y + m[8] * z + m[12]) / w,
+                (m[1] * x + m[5] * y + m[9] * z + m[13]) / w,
+                (m[2] * x + m[6] * y + m[10] * z + m[14]) / w
+        };
+    }
+
+    static ModelQuad tesrQuad(List<TesrVertex> vertices, float[] matrix, int glColor) {
+        if (vertices.size() != 3 && vertices.size() != 4) return null;
+        ModelQuad quad = new ModelQuad();
+        for (int i = 0; i < 4; i++) {
+            TesrVertex vertex = vertices.get(Math.min(i, vertices.size() - 1));
+            double[] pos = transformTesrVertex(matrix, vertex.x(), vertex.y(), vertex.z());
+            // Allow overhanging models, but reject vertices more than four blocks past a cube face.
+            for (double axis : pos) if (!Double.isFinite(axis) || axis < -4 || axis > 5) return null;
+            if (!Double.isFinite(vertex.u()) || !Double.isFinite(vertex.v())) return null;
+            quad.setX(i, (float) pos[0]);
+            quad.setY(i, (float) pos[1]);
+            quad.setZ(i, (float) pos[2]);
+            quad.setTexU(i, (float) vertex.u());
+            quad.setTexV(i, (float) vertex.v());
+            quad.setColor(i, vertex.color() == null ? glColor : vertex.color());
+        }
+        return quad;
+    }
+
+    private static int nativeColor(int r, int g, int b, int a) {
+        int rgba = r << 24 | g << 16 | b << 8 | a;
+        return LITTLE_ENDIAN ? Integer.reverseBytes(rgba) : rgba;
+    }
+
+    private Texture tesrTexture(int textureId) {
+        if (!tesrTextures.containsKey(textureId)) {
+            Texture texture = null;
+            try (TexturePixels pixels = readTexture(textureId, MAX_TESR_TEXTURE_SIDE)) {
+                if (pixels != null) {
+                    var image = sliceAtlas(pixels.rgba(), pixels.width(), pixels.height(), 0, 0,
+                            pixels.width(), pixels.height());
+                    texture = pngTexture(image);
+                }
+            } catch (IOException unavailable) {
+                // Cache unavailable bindings along with textures that exceed the size cap.
+            }
+            tesrTextures.put(textureId, texture);
+        }
+        return tesrTextures.get(textureId);
+    }
+
     private Texture texture(TextureAtlasSprite sprite, IResourceManager resources) {
         if (!textures.containsKey(sprite)) {
             var animation = SpriteAnimationExtractor.extract(sprite, 0xFFFFFF, 0);
             Texture texture = animation == null ? null : animatedTexture(animation);
             if (texture == null) {
                 try {
-                    BufferedImage image = firstFrame(sprite, resources, sprite == atlas.missing, this::readAtlasFrame);
-                    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-                    if (ImageIO.write(image, "png", bytes)) {
-                        byte[] png = bytes.toByteArray();
-                        texture = new Texture(EntityKey.blockTextureKey(png), png);
-                    }
+                    texture = pngTexture(firstFrame(sprite, resources, sprite == atlas.missing, this::readAtlasFrame));
                 } catch (IOException unavailable) {
                     // Cache unavailable sprites too; many blocks can use the same texture.
                 }
@@ -194,6 +469,13 @@ final class BlockModelCapturer implements AutoCloseable {
             textures.put(sprite, texture);
         }
         return textures.get(sprite);
+    }
+
+    private static Texture pngTexture(BufferedImage image) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        if (!ImageIO.write(image, "png", bytes)) return null;
+        byte[] png = bytes.toByteArray();
+        return new Texture(EntityKey.blockTextureKey(png), png);
     }
 
     private static Texture animatedTexture(SpriteAnimationExtractor.ExtractedAnimation animation) {
@@ -252,7 +534,7 @@ final class BlockModelCapturer implements AutoCloseable {
         if (closed) throw new IOException("Block model capturer is closed");
         if (!atlasReadAttempted) {
             atlasReadAttempted = true;
-            atlasPixels = readAtlas(atlasMap);
+            atlasPixels = readTexture(atlasMap.getGlTextureId(), Integer.MAX_VALUE);
         }
         return atlasPixels == null ? null : sliceAtlas(atlasPixels.rgba(), atlasPixels.width(), atlasPixels.height(),
                 sprite.getOriginX(), sprite.getOriginY(), sprite.getIconWidth(), sprite.getIconHeight());
@@ -261,13 +543,13 @@ final class BlockModelCapturer implements AutoCloseable {
     @Override
     public synchronized void close() {
         closed = true;
-        AtlasPixels pixels = atlasPixels;
+        TexturePixels pixels = atlasPixels;
         atlasPixels = null;
         if (pixels != null) pixels.close();
     }
 
-    private static AtlasPixels readAtlas(TextureMap map) {
-        AtlasPixels pixels = null;
+    private static TexturePixels readTexture(int textureId, int maxSide) {
+        TexturePixels pixels = null;
         boolean success = false;
         try {
             var caps = GLContext.getCapabilities();
@@ -278,13 +560,14 @@ final class BlockModelCapturer implements AutoCloseable {
             boolean usePbo = caps.OpenGL21 || caps.GL_ARB_pixel_buffer_object;
             int pbo = usePbo ? GL11.glGetInteger(GL21.GL_PIXEL_PACK_BUFFER_BINDING) : 0;
             try {
-                GL11.glBindTexture(GL11.GL_TEXTURE_2D, map.getGlTextureId());
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, textureId);
                 int width = GL11.glGetTexLevelParameteri(GL11.GL_TEXTURE_2D, 0, GL11.GL_TEXTURE_WIDTH);
                 int height = GL11.glGetTexLevelParameteri(GL11.GL_TEXTURE_2D, 0, GL11.GL_TEXTURE_HEIGHT);
                 long texels = (long) width * height;
-                if (width <= 0 || height <= 0 || texels > Integer.MAX_VALUE / 4) return null;
+                if (width <= 0 || height <= 0 || width > maxSide || height > maxSide
+                        || texels > Integer.MAX_VALUE / 4) return null;
                 BufferRelease release = BufferRelease.forDirectBuffer();
-                pixels = new AtlasPixels(ByteBuffer.allocateDirect((int) texels * 4), width, height, release);
+                pixels = new TexturePixels(ByteBuffer.allocateDirect((int) texels * 4), width, height, release);
                 if (pbo != 0) GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, 0);
                 for (int i = 0; i < pack.length; i++) GL11.glPixelStorei(PACK_SETTINGS[i], i == 0 ? 1 : 0);
                 GL11.glGetError(); // Ignore a previously reported error when checking this read.
@@ -324,13 +607,13 @@ final class BlockModelCapturer implements AutoCloseable {
         return image(width, height, argb);
     }
 
-    private record AtlasPixels(ByteBuffer rgba, int width, int height, BufferRelease release)
+    private record TexturePixels(ByteBuffer rgba, int width, int height, BufferRelease release)
             implements AutoCloseable {
         @Override public void close() {
             try {
                 release.free(rgba);
             } catch (ReflectiveOperationException failure) {
-                throw new IllegalStateException("Could not free the block atlas snapshot", failure);
+                throw new IllegalStateException("Could not free the block texture snapshot", failure);
             }
         }
     }

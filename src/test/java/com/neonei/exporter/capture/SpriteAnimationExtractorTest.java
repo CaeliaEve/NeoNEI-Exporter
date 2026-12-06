@@ -69,6 +69,61 @@ class SpriteAnimationExtractorTest {
         assertEquals(0xFF401004, frame.getRGB(32, 63));
     }
 
+    @Test void aspectPngTintsRgbAndKeepsAlphaAndSharpPixelBoundaries() throws IOException {
+        var original = new BufferedImage(2, 2, BufferedImage.TYPE_INT_ARGB);
+        original.setRGB(0, 0, 0x80FFFFFF);
+        original.setRGB(1, 0, 0xFF804020);
+        original.setRGB(0, 1, 0x00FFFFFF);
+        original.setRGB(1, 1, 0x4080FF80);
+        var result = ImageIO.read(new ByteArrayInputStream(tintedPng(original, 0x804020, 64)));
+        assertEquals(64, result.getWidth());
+        assertEquals(64, result.getHeight());
+        assertEquals(0x80804020, result.getRGB(31, 31));
+        assertEquals(0xFF401004, result.getRGB(32, 31));
+        assertEquals(0x00804020, result.getRGB(31, 32));
+        assertEquals(0x40404010, result.getRGB(32, 32));
+    }
+
+    @Test void compositesPassesInDrawOrderWithTheirOwnTimingAndReusesIdenticalFrames() throws IOException {
+        int green = 0xFF00FF00;
+        var base = Layer.still(pixel(RED));
+        var middle = new Layer(List.of(new int[]{0}, new int[]{0x800000FF}),
+                new int[]{0, 1}, new int[]{2, 3});
+        var top = new Layer(List.of(new int[]{0}, new int[]{green}),
+                new int[]{0, 1, 0}, new int[]{3, 1, 1});
+
+        var animation = composite(List.of(base, middle, top), 1, 1);
+        assertNotNull(animation);
+        assertEquals(3, animation.uniqueFramesPng().size());
+        assertArrayEquals(new int[]{0, 1, 2, 1}, animation.sequenceToUniqueIndex());
+        assertArrayEquals(new int[]{100, 50, 50, 50}, animation.frameTimesMs());
+        assertEquals(RED, image(animation, 0).getRGB(0, 0));
+        assertEquals(0xFF7F0080, image(animation, 1).getRGB(0, 0));
+        assertEquals(green, image(animation, 2).getRGB(0, 0));
+    }
+
+    @Test void fboSamplesMergeAdjacentDuplicatesAndReuseEarlierPngs() throws IOException {
+        var animation = deduplicateFboFrames(List.of(pixel(RED), pixel(RED), pixel(BLUE), pixel(RED)),
+                new int[]{48, 52, 60, 50});
+        assertNotNull(animation);
+        assertEquals(2, animation.uniqueFramesPng().size());
+        assertArrayEquals(new int[]{0, 1, 0}, animation.sequenceToUniqueIndex());
+        assertArrayEquals(new int[]{100, 60, 50}, animation.frameTimesMs());
+        assertEquals(RED, image(animation, 0).getRGB(0, 0));
+        assertEquals(BLUE, image(animation, 1).getRGB(0, 0));
+        assertNull(deduplicateFboFrames(List.of(pixel(RED), pixel(RED)), new int[]{50, 50}));
+    }
+
+    @Test void compositesUntilAllPassesReturnToTheirInitialPhase() throws IOException {
+        var bottom = new Layer(PAIR, new int[]{0, 1}, new int[]{2, 1});
+        var top = new Layer(List.of(new int[]{0}, new int[]{0xFF00FF00}), new int[]{0, 1}, new int[]{1, 1});
+        var animation = composite(List.of(bottom, top), 1, 1);
+        assertNotNull(animation);
+        assertArrayEquals(new int[]{0, 1, 2, 1, 0, 1}, animation.sequenceToUniqueIndex());
+        assertArrayEquals(new int[]{50, 50, 50, 50, 50, 50}, animation.frameTimesMs());
+        assertEquals(BLUE, image(animation, 2).getRGB(0, 0));
+    }
+
     @Test void atlasMetadataSetsPlaybackOrderAndNativeFrameSize() throws Exception {
         var sprite = new TextureAtlasSprite("test:animated") {};
         sprite.setIconWidth(2);
@@ -108,5 +163,11 @@ class SpriteAnimationExtractorTest {
 
     private static BufferedImage image(ExtractedAnimation animation, int frame) throws IOException {
         return ImageIO.read(new ByteArrayInputStream(animation.uniqueFramesPng().get(frame)));
+    }
+
+    private static BufferedImage pixel(int argb) {
+        var result = new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB);
+        result.setRGB(0, 0, argb);
+        return result;
     }
 }

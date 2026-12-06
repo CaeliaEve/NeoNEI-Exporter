@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.gtnewhorizon.gtnhlib.client.renderer.cel.model.quad.ModelQuad;
 import com.neonei.exporter.capture.BlockModelCapturer.SpriteIndex;
+import com.neonei.exporter.capture.BlockModelCapturer.TesrVertex;
 import com.neonei.exporter.capture.BlockModelCapturer.UvBounds;
 import com.neonei.exporter.capture.StructureDomainCollector.ChannelBounds;
 import com.neonei.exporter.capture.StructureDomainCollector.Position;
@@ -39,11 +40,14 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import static com.neonei.exporter.capture.BlockModelCapturer.FULL_TEXTURE_UV;
 import static com.neonei.exporter.capture.BlockModelCapturer.encodeQuad;
 import static com.neonei.exporter.capture.BlockModelCapturer.firstFrame;
 import static com.neonei.exporter.capture.BlockModelCapturer.quadCoordinates;
 import static com.neonei.exporter.capture.BlockModelCapturer.rgba;
 import static com.neonei.exporter.capture.BlockModelCapturer.sliceAtlas;
+import static com.neonei.exporter.capture.BlockModelCapturer.tesrQuad;
+import static com.neonei.exporter.capture.BlockModelCapturer.transformTesrVertex;
 import static com.neonei.exporter.capture.StructureDomainCollector.addBuilderMetadata;
 import static com.neonei.exporter.capture.StructureDomainCollector.sampleTiers;
 import static com.neonei.exporter.capture.StructureDomainCollector.snapshot;
@@ -54,6 +58,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class StructureVoxelsTest {
     private static final String TEXTURE = "b_0123456789abcdef";
     private static final UvBounds UV = new UvBounds(0.25f, 0.5f, 0.5f, 0.75f);
+    private static final float[] IDENTITY = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 
     @Test void normalizesAndSortsVoxelsWithStablePaletteIndices() throws Exception {
         var blocks = new LinkedHashMap<Position, String>();
@@ -299,6 +304,59 @@ class StructureVoxelsTest {
         ModelQuad invalid = exampleQuad();
         invalid.setTexU(0, Float.POSITIVE_INFINITY);
         assertNull(quadCoordinates(invalid, UV));
+    }
+
+    @Test void transformsTesrVerticesWithTheColumnMajorModelview() {
+        float[] matrix = {
+                0, 0, -2, 0,
+                0, 0.5f, 0, 0,
+                1, 0, 0, 0,
+                0.25f, 0.125f, 0.75f, 1
+        };
+        assertArrayEquals(new double[]{0.75, 0.375, 0.25},
+                transformTesrVertex(matrix, 0.25, 0.5, 0.5), 1e-9);
+    }
+
+    @Test void convertsATesrTriangleToAQuadByRepeatingItsLastVertex() {
+        var vertices = List.of(
+                new TesrVertex(0, 0, 0, 0, 0, null),
+                new TesrVertex(1, 0, 0, 1, 0, null),
+                new TesrVertex(0, 1, 0, 0, 1, nativeRgba(0x12345678)));
+        ModelQuad quad = tesrQuad(vertices, IDENTITY, nativeRgba(0xffffffff));
+        JsonArray coordinates = quadCoordinates(quad, FULL_TEXTURE_UV);
+        assertEquals(new JsonParser().parse("[0,0,0,0,0, 1,0,0,1,0, 0,1,0,0,1, 0,1,0,0,1]"),
+                coordinates);
+        assertEquals(new JsonParser().parse("[4294967295,4294967295,305419896,305419896]"),
+                encodeQuad(quad, TEXTURE, 1, coordinates).get("vc"));
+    }
+
+    @Test void filtersTesrPrimitivesByTransformedBoundsAndArea() {
+        var a = new TesrVertex(-4, 0, 0, 0, 0, null);
+        var b = new TesrVertex(5, 0, 0, 1, 0, null);
+        var c = new TesrVertex(0, 1, 0, 0, 1, null);
+        assertNotNull(quadCoordinates(tesrQuad(List.of(a, b, c), IDENTITY, -1), FULL_TEXTURE_UV));
+
+        float[] translated = IDENTITY.clone();
+        translated[12] = 0.125f;
+        assertNull(tesrQuad(List.of(a, b, c), translated, -1));
+        translated[12] = -0.125f;
+        assertNull(tesrQuad(List.of(a, b, c), translated, -1));
+        assertNull(tesrQuad(List.of(a, b, new TesrVertex(0, 1, Double.NaN, 0, 1, null)), IDENTITY, -1));
+        assertNull(quadCoordinates(tesrQuad(List.of(a, b, a), IDENTITY, -1), FULL_TEXTURE_UV));
+    }
+
+    @Test void normalizesTesrUvsAgainstTheSpriteOrWholeTexture() {
+        var vertices = List.of(
+                new TesrVertex(0, 0, 0, -0.125, 0.5, null),
+                new TesrVertex(1, 0, 0, 0.5, 0.625, null),
+                new TesrVertex(1, 1, 0, 1.25, 0.75, null),
+                new TesrVertex(0, 1, 0, 0.375, 1.25, null));
+        ModelQuad quad = tesrQuad(vertices, IDENTITY, -1);
+        var parser = new JsonParser();
+        assertEquals(parser.parse("[0,0,0,0,0.5, 1,0,0,0.5,0.625, 1,1,0,1,0.75, 0,1,0,0.375,1]"),
+                quadCoordinates(quad, FULL_TEXTURE_UV));
+        assertEquals(parser.parse("[0,0,0,0,0, 1,0,0,1,0.5, 1,1,0,1,1, 0,1,0,0.5,1]"),
+                quadCoordinates(quad, UV));
     }
 
     @Test void convertsNativeColorsToUnsignedRgba() {

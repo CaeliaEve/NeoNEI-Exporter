@@ -2,6 +2,8 @@ package com.neonei.exporter.capture;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.neonei.exporter.io.EntityKey;
+import net.minecraft.client.Minecraft;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.crafting.IRecipe;
@@ -18,6 +20,8 @@ import thaumcraft.api.research.ResearchCategories;
 import thaumcraft.api.research.ResearchItem;
 import thaumcraft.api.research.ResearchPage;
 
+import javax.imageio.ImageIO;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -72,11 +76,14 @@ final class ThaumcraftDomainCollector {
                 Set<String> items = links.getOrDefault(tag, Collections.emptySet());
                 List<String> components = new ArrayList<>();
                 if (a.getComponents() != null) for (Aspect c : a.getComponents()) if (c != null) components.add(c.getTag());
+                JsonObject payload = object("tag", tag, "color", DomainRows.color(a.getColor()), "primal", a.isPrimal(),
+                        "components", DomainRows.strings(components), "description", description,
+                        "itemCount", items.size());
+                String iconKey = rows.attempt(ASPECTS, tag, index, "aspect_icon", () -> aspectIcon(a, rows), null);
+                if (iconKey != null) payload.addProperty("iconKey", iconKey);
                 DomainRows.emit(rows, DomainRows.record(ASPECTS, tag, name,
-                        tag + " " + name + " " + description + " " + String.join(" ", components), items,
-                        object("tag", tag, "color", DomainRows.color(a.getColor()), "primal", a.isPrimal(),
-                                "components", DomainRows.strings(components), "description", description,
-                                "itemCount", items.size())), tooltip);
+                        tag + " " + name + " " + description + " " + String.join(" ", components), items, payload),
+                        tooltip);
                 return null;
             }, null));
         List<ResearchItem> research = session.game(rows -> rows.attempt(RESEARCH, "Thaumcraft", -1, "registry", () -> {
@@ -98,6 +105,21 @@ final class ThaumcraftDomainCollector {
                 else DomainRows.emit(rows, research(r, name, text, rows), tooltip);
                 return null;
             }, null));
+    }
+
+    private static String aspectIcon(Aspect aspect, CaptureRows rows) throws IOException {
+        var location = aspect.getImage();
+        Minecraft mc = Minecraft.getMinecraft();
+        if (location == null || mc == null || mc.getResourceManager() == null) return null;
+        byte[] png;
+        try (var in = mc.getResourceManager().getResource(location).getInputStream()) {
+            var image = ImageIO.read(in);
+            if (image == null) throw new IOException("Unreadable aspect icon: " + location);
+            png = SpriteAnimationExtractor.tintedPng(image, aspect.getColor(), 64);
+        }
+        String key = EntityKey.blockTextureKey(png);
+        rows.blockTexture(key, png);
+        return key;
     }
 
     // Thaumcraft also allows object tags registered against an array of metadata values.
