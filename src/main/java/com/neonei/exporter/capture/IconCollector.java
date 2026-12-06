@@ -48,18 +48,18 @@ import java.util.concurrent.TimeUnit;
 final class IconCollector {
     private static final int SIZE = 64;
     private static final int BATCH_SIZE = 16;
-    private static final int FBO_BUCKET_SIZE = 64;
+    private static final int FBO_BUCKET_SIZE = 32;
     private static final long RENDER_BUDGET = TimeUnit.MILLISECONDS.toNanos(6);
     private static final String[] DYNAMIC_NAMES = {"animated", "cosmic", "halo", "spacetime", "infinity",
             "universium", "transcendent", "eternity", "magmatter"};
 
     enum FboProfile {
-        TRANSCENDENT(36, 143),
-        RAINBOW_90(18, 250),
-        GAIA_180(18, 500),
-        GLITCH_2000(20, 100),
+        TRANSCENDENT(103, 50),
+        RAINBOW_90(45, 100),
+        GAIA_180(45, 200),
+        GLITCH_2000(40, 50),
         INFINITY(20, 50),
-        STANDARD(12, 100);
+        STANDARD(24, 50);
 
         final int frames;
         final int intervalMs;

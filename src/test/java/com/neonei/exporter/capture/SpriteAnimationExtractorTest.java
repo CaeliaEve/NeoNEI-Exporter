@@ -109,15 +109,16 @@ class SpriteAnimationExtractorTest {
         assertNull(deduplicateFboFrames(List.of(pixel(RED), pixel(RED)), new int[]{50, 50}));
     }
 
-    @Test void fboSamplesKeepAll36FramesOfATranscendentSpin() throws IOException {
-        var frames = IntStream.range(0, 36).mapToObj(i -> pixel(0xFF000000 | i)).toList();
-        int[] times = IntStream.generate(() -> 143).limit(frames.size()).toArray();
+    @Test void fboSamplesKeepAll103FramesOfATranscendentSpin() throws IOException {
+        var frames = IntStream.range(0, 103).mapToObj(i -> pixel(0xFF000000 | i)).toList();
+        int[] times = IntStream.generate(() -> 50).limit(frames.size()).toArray();
         var animation = deduplicateFboFrames(frames, times);
         assertNotNull(animation);
-        assertEquals(36, animation.uniqueFramesPng().size());
+        assertEquals(103, animation.uniqueFramesPng().size());
         assertArrayEquals(times, animation.frameTimesMs());
-        assertEquals(5148, Arrays.stream(animation.frameTimesMs()).sum());
-        assertEquals(0xFF000023, image(animation, 35).getRGB(0, 0));
+        assertEquals(5150, Arrays.stream(animation.frameTimesMs()).sum());
+        assertEquals(0xFF000066, image(animation, 102).getRGB(0, 0));
+        assertEquals("base_f102", animation.frameKey("base", 102));
     }
 
     @Test void fboSamplesStopAtTheUniqueFrameLimit() throws IOException {
@@ -126,7 +127,7 @@ class SpriteAnimationExtractorTest {
         var animation = deduplicateFboFrames(frames, times);
         assertNotNull(animation);
         assertEquals(MAX_UNIQUE_FRAMES, animation.uniqueFramesPng().size());
-        assertEquals("base_f63", animation.frameKey("base", MAX_UNIQUE_FRAMES - 1));
+        assertEquals("base_f127", animation.frameKey("base", MAX_UNIQUE_FRAMES - 1));
     }
 
     @Test void fboProfilesUseSelectedGtRendererBeforeForgeRendererFallback() {
@@ -146,12 +147,12 @@ class SpriteAnimationExtractorTest {
         assertEquals(STANDARD, select("GeneratedMaterialRenderer", wrapper));
         assertEquals(STANDARD, select(null, null));
 
-        assertArrayEquals(new int[]{36, 143}, new int[]{TRANSCENDENT.frames, TRANSCENDENT.intervalMs});
-        assertArrayEquals(new int[]{18, 250}, new int[]{RAINBOW_90.frames, RAINBOW_90.intervalMs});
-        assertArrayEquals(new int[]{18, 500}, new int[]{GAIA_180.frames, GAIA_180.intervalMs});
-        assertArrayEquals(new int[]{20, 100}, new int[]{GLITCH_2000.frames, GLITCH_2000.intervalMs});
+        assertArrayEquals(new int[]{103, 50}, new int[]{TRANSCENDENT.frames, TRANSCENDENT.intervalMs});
+        assertArrayEquals(new int[]{45, 100}, new int[]{RAINBOW_90.frames, RAINBOW_90.intervalMs});
+        assertArrayEquals(new int[]{45, 200}, new int[]{GAIA_180.frames, GAIA_180.intervalMs});
+        assertArrayEquals(new int[]{40, 50}, new int[]{GLITCH_2000.frames, GLITCH_2000.intervalMs});
         assertArrayEquals(new int[]{20, 50}, new int[]{INFINITY.frames, INFINITY.intervalMs});
-        assertArrayEquals(new int[]{12, 100}, new int[]{STANDARD.frames, STANDARD.intervalMs});
+        assertArrayEquals(new int[]{24, 50}, new int[]{STANDARD.frames, STANDARD.intervalMs});
     }
 
     @Test void compositesUntilAllPassesReturnToTheirInitialPhase() throws IOException {
@@ -191,15 +192,26 @@ class SpriteAnimationExtractorTest {
         assertEquals(RED, image(sequential, 0).getRGB(0, 0));
     }
 
-    @Test void stridesLongAtlasPlaybackInMetadataOrderForExtractionAndCompositing() throws Exception {
-        var sprite = new TextureAtlasSprite("test:long") {};
-        sprite.setIconWidth(1);
-        sprite.setIconHeight(1);
-        sprite.setFramesTextureData(IntStream.range(0, 128)
+    @Test void keeps128FrameSpritesLosslessAndStridesOverLimitAtlasPlayback() throws Exception {
+        var sprite128 = new TextureAtlasSprite("test:spacetime") {};
+        sprite128.setIconWidth(1);
+        sprite128.setIconHeight(1);
+        sprite128.setFramesTextureData(IntStream.range(0, 128)
                 .mapToObj(i -> new int[][]{{0xFF000000 | i}}).toList());
         var metadata = TextureAtlasSprite.class.getDeclaredField("animationMetadata");
         metadata.setAccessible(true);
-        var reverse = IntStream.range(0, 128).mapToObj(i -> new AnimationFrame(127 - i)).toList();
+        metadata.set(sprite128, new AnimationMetadataSection(List.of(), 1, 1, 3));
+        var lossless = extract(sprite128, 0xFFFFFF, 1);
+        assertNotNull(lossless);
+        assertEquals(128, lossless.uniqueFramesPng().size());
+        assertArrayEquals(IntStream.generate(() -> 150).limit(128).toArray(), lossless.frameTimesMs());
+
+        var sprite = new TextureAtlasSprite("test:long") {};
+        sprite.setIconWidth(1);
+        sprite.setIconHeight(1);
+        sprite.setFramesTextureData(IntStream.range(0, 256)
+                .mapToObj(i -> new int[][]{{0xFF000000 | i}}).toList());
+        var reverse = IntStream.range(0, 256).mapToObj(i -> new AnimationFrame(255 - i)).toList();
         metadata.set(sprite, new AnimationMetadataSection(reverse, 1, 1, 1));
 
         var layer = atlasLayer(sprite, 0xFFFFFF, 1);
@@ -208,26 +220,26 @@ class SpriteAnimationExtractorTest {
         var composited = composite(List.of(layer, Layer.still(pixel(0))), 1, 1);
         for (var animation : Arrays.asList(extracted, composited)) {
             assertNotNull(animation);
-            assertEquals(32, animation.uniqueFramesPng().size());
-            assertArrayEquals(IntStream.generate(() -> 200).limit(32).toArray(), animation.frameTimesMs());
-            assertEquals(0xFF00007F, image(animation, 0).getRGB(0, 0));
-            assertEquals(0xFF000003, image(animation, 31).getRGB(0, 0));
+            assertEquals(128, animation.uniqueFramesPng().size());
+            assertArrayEquals(IntStream.generate(() -> 100).limit(128).toArray(), animation.frameTimesMs());
+            assertEquals(0xFF0000FF, image(animation, 0).getRGB(0, 0));
+            assertEquals(0xFF000001, image(animation, 127).getRGB(0, 0));
         }
     }
 
     @Test void stridePreservesUnequalFrameTimesAndTheFinalPartialGroup() throws IOException {
-        int[] steps = IntStream.range(0, 67).toArray();
-        int[] ticks = IntStream.of(steps).map(i -> i % 3 + 1).toArray();
+        int[] steps = IntStream.range(0, 131).toArray();
+        int[] ticks = IntStream.of(steps).map(i -> i % 2 + 1).toArray();
         var frames = IntStream.of(steps).mapToObj(i -> new int[]{0xFF000000 | i}).toList();
         var extracted = extractFromFrames(frames, 1, 1, steps, ticks, 0xFFFFFF, 0);
         var composited = composite(List.of(new Layer(frames, steps, ticks), Layer.still(pixel(0))), 1, 1);
-        int[] expectedTimes = IntStream.range(0, 23).map(i -> i == 22 ? 50 : 300).toArray();
+        int[] expectedTimes = IntStream.range(0, 66).map(i -> i == 65 ? 50 : 150).toArray();
         for (var animation : Arrays.asList(extracted, composited)) {
             assertNotNull(animation);
-            assertEquals(23, animation.uniqueFramesPng().size());
+            assertEquals(66, animation.uniqueFramesPng().size());
             assertArrayEquals(expectedTimes, animation.frameTimesMs());
-            assertEquals(0xFF000003, image(animation, 1).getRGB(0, 0));
-            assertEquals(0xFF000042, image(animation, 22).getRGB(0, 0));
+            assertEquals(0xFF000002, image(animation, 1).getRGB(0, 0));
+            assertEquals(0xFF000082, image(animation, 65).getRGB(0, 0));
         }
     }
 

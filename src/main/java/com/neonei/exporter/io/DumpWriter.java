@@ -37,8 +37,8 @@ import static java.nio.file.StandardOpenOption.WRITE;
 /** One export worker writes rows in order. Closing without finish rolls back the staging directory. */
 public final class DumpWriter implements Closeable {
     private static final Pattern COMPONENT = Pattern.compile("[a-zA-Z0-9_-]+");
-    private static final Pattern ICON_KEY = Pattern.compile("[if]_[a-f0-9]{16}(_f[0-9]{2})?");
-    private static final Pattern BLOCK_TEXTURE_KEY = Pattern.compile("b_[a-f0-9]{16}(_f[0-9]{2})?");
+    private static final Pattern ICON_KEY = Pattern.compile("[if]_[a-f0-9]{16}(_f([0-9]{2}|[1-9][0-9]{2}))?");
+    private static final Pattern BLOCK_TEXTURE_KEY = Pattern.compile("b_[a-f0-9]{16}(_f([0-9]{2}|[1-9][0-9]{2}))?");
     private static final Pattern ANIMATION_KEY = Pattern.compile("[ifb]_[a-f0-9]{16}");
 
     public enum Section {

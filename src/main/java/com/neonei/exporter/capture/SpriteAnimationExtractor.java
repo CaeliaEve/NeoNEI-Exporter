@@ -22,9 +22,9 @@ import java.util.function.IntFunction;
 import java.util.function.IntUnaryOperator;
 
 final class SpriteAnimationExtractor {
-    static final int MAX_UNIQUE_FRAMES = 64;
-    static final int MAX_SEQUENCE_LENGTH = 128;
-    static final int MAX_SPRITE_FRAMES = 32;
+    static final int MAX_UNIQUE_FRAMES = 128;
+    static final int MAX_SEQUENCE_LENGTH = 256;
+    static final int MAX_SPRITE_FRAMES = 128;
     static final int TICK_MS = 50;
 
     private record Playback(int[] indices, int[] ticks) {}

@@ -205,6 +205,20 @@ class EntityKeyAndIoTest {
         }
         var manifest = new JsonParser().parse(Files.readString(dump.resolve("manifest.json"))).getAsJsonObject();
         assertEquals(2, manifest.getAsJsonObject("counts").get("icons").getAsInt());
+
+        Path extended = root.resolve("animated-128");
+        try (DumpWriter writer = new DumpWriter(extended, ExportMode.ALL, "en_US", new JsonObject())) {
+            writer.writeIcon(item, base);
+            writer.writeIcon(item + "_f102", frame);
+            writer.writeBlockTexture(block, base);
+            writer.writeBlockTexture(block + "_f127", frame);
+            writer.writeAnimation(item, List.of(item, item + "_f102"), new int[]{50, 50});
+            writer.writeAnimation(block, List.of(block, block + "_f127"), new int[]{150, 150});
+            assertThrows(IllegalArgumentException.class, () -> writer.writeIcon(item + "_f001", frame));
+            assertThrows(IllegalArgumentException.class, () -> writer.writeBlockTexture(block + "_f1000", frame));
+            writer.finish();
+        }
+        assertTrue(Files.exists(extended.resolve("animations.json")));
     }
 
     @Test
